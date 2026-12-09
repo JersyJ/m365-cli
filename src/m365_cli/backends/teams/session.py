@@ -6,12 +6,17 @@ import time
 from typing import Any, ClassVar, Literal
 
 from m365_cli.backends.browser.cdp import CdpConnection
-from m365_cli.backends.browser.session import PageSession, host_of, retry_wait
+from m365_cli.backends.browser.session import PageSession, retry_wait
 from m365_cli.core.errors import BackendUnavailableError, M365Error, NotFoundError
 
 TEAMS_URL = "https://teams.cloud.microsoft/"
 TEAMS_HOSTS = ("teams.cloud.microsoft", "teams.microsoft.com", "teams.chat.microsoft.com")
-_NO_TOKEN_WAIT = 40
+_NO_TOKEN_WAIT = 15
+_FORGET_SKYPE_TOKENS = """(() => {
+  const keys = Object.keys(localStorage).filter((k) => k.endsWith('.Discover.SKYPE-TOKEN'));
+  keys.forEach((k) => localStorage.removeItem(k));
+  return keys.length;
+})()"""
 _MAX_RETRIES = 3
 
 Auth = Literal["skype"] | str
@@ -51,27 +56,18 @@ class TeamsSession(PageSession):
         super()._install_hook(cdp)
 
     def _recover(self, cdp: CdpConnection, href: str, waited: float) -> None:
-        """Teams reused a cached skype token and never called authz: clear its site data once.
+        """Teams reused its cached (encrypted) skype token and never called authz: drop that cache once.
 
-        Clearing local storage signs the user out, so it is done only when Teams really made no
-        authz call. A call still in flight, or a token for another tenant (Teams switched to a
-        guest organization), must not wipe the sign-in.
+        Only the `*.Discover.SKYPE-TOKEN` entries are removed, so the reload makes Teams call authz
+        again. Clearing the whole origin would also remove MSAL's cache and sign the user out.
         """
         if self._cleared or waited < _NO_TOKEN_WAIT:
             return
         state = self._state(cdp)
         if state is None or not state.get("me") or state.get("skype"):
             return
-        if state.get("authzCalls") or state.get("accounts"):
-            return
         self._cleared = True
-        cdp.call(
-            "Storage.clearDataForOrigin",
-            {
-                "origin": f"https://{host_of(href)}",
-                "storageTypes": "local_storage,indexeddb,cache_storage,service_workers",
-            },
-        )
+        cdp.evaluate(_FORGET_SKYPE_TOKENS)
         cdp.call("Page.navigate", {"url": TEAMS_URL})
 
     def request(
