@@ -11,7 +11,7 @@ from m365_cli.core.errors import BackendUnavailableError, M365Error, NotFoundErr
 
 TEAMS_URL = "https://teams.cloud.microsoft/"
 TEAMS_HOSTS = ("teams.cloud.microsoft", "teams.microsoft.com", "teams.chat.microsoft.com")
-_NO_TOKEN_WAIT = 15
+_NO_TOKEN_WAIT = 40
 _MAX_RETRIES = 3
 
 Auth = Literal["skype"] | str
@@ -51,11 +51,18 @@ class TeamsSession(PageSession):
         super()._install_hook(cdp)
 
     def _recover(self, cdp: CdpConnection, href: str, waited: float) -> None:
-        """Teams reused a cached skype token and never called authz: clear its site data once."""
+        """Teams reused a cached skype token and never called authz: clear its site data once.
+
+        Clearing local storage signs the user out, so it is done only when Teams really made no
+        authz call. A call still in flight, or a token for another tenant (Teams switched to a
+        guest organization), must not wipe the sign-in.
+        """
         if self._cleared or waited < _NO_TOKEN_WAIT:
             return
         state = self._state(cdp)
         if state is None or not state.get("me") or state.get("skype"):
+            return
+        if state.get("authzCalls") or state.get("accounts"):
             return
         self._cleared = True
         cdp.call(
