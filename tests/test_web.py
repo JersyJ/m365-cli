@@ -222,3 +222,41 @@ def test_slow_browser_call_is_not_retried(monkeypatch, tmp_path):
     assert app._cdp is slow
     assert started == []
     assert len(sockets) == 1
+
+
+class _RecordingCdp:
+    """Records DevTools calls; enough for TeamsSession._recover."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        self.calls.append(method)
+        return {}
+
+
+def _recover_with(monkeypatch: pytest.MonkeyPatch, tmp_path, state: dict) -> list[str]:
+    from m365_cli.backends.teams.session import TeamsSession
+
+    session = TeamsSession(BrowserConfig(port=1, profile_dir=tmp_path))
+    monkeypatch.setattr(session, "_state", lambda cdp: state)
+    cdp = _RecordingCdp()
+    session._recover(cdp, "https://teams.cloud.microsoft/", waited=60)
+    return cdp.calls
+
+
+def test_teams_without_authz_call_clears_site_data_once(monkeypatch, tmp_path):
+    state = {"me": {"oid": "a"}, "skype": None, "accounts": 0, "authzCalls": 0}
+    assert _recover_with(monkeypatch, tmp_path, state) == ["Storage.clearDataForOrigin", "Page.navigate"]
+
+
+@pytest.mark.parametrize(
+    "seen",
+    [
+        {"accounts": 0, "authzCalls": 1},  # authz still in flight
+        {"accounts": 1, "authzCalls": 1},  # skype token for another tenant (guest organization)
+    ],
+)
+def test_teams_with_authz_call_keeps_the_sign_in(monkeypatch, tmp_path, seen):
+    state = {"me": {"oid": "a"}, "skype": None, **seen}
+    assert _recover_with(monkeypatch, tmp_path, state) == []

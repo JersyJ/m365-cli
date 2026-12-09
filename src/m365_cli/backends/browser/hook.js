@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 9;
+  const VERSION = 10;
   if (window.__m365cli && window.__m365cli.version === VERSION) return;
 
   const bearers = new Map();
@@ -7,6 +7,10 @@
   const people = new Map();
   const OUTLOOK_AUD = 'https://outlook.office.com';
   let outlookOwner = null;
+  // The account Teams got its skype token for. Differs from the primary (home) account when
+  // Teams is switched to an organization where the user is a guest.
+  let skypeOwner = null;
+  let authzCalls = 0;
   const originalFetch = window.fetch.bind(window);
 
   const claimsOf = (bearer) => {
@@ -56,6 +60,7 @@
             value: j.tokens.skypeToken,
             exp: Date.now() + Number(j.tokens.expiresIn || 3600) * 1000,
           });
+          if (claims.oid) skypeOwner = claims.oid;
         }
       }).catch(() => {});
     } else if (/\/oauth2\/v2\.0\/token/.test(url)) {
@@ -70,6 +75,7 @@
     const headers = (init && init.headers) || (input instanceof Request ? input.headers : null);
     const authorization = headerOf(headers, 'authorization');
     keepBearer(authorization);
+    if (/\/authsvc\/v1\.0\/authz/.test(url)) authzCalls += 1;
     const response = await originalFetch(input, init);
     watchResponse(url, response, authorization);
     return response;
@@ -99,7 +105,12 @@
 
   const me = () => {
     const id = primaryId() || outlookOwner;
-    return id ? people.get(id) || null : null;
+    const user = id ? people.get(id) || null : null;
+    // Teams is in another tenant (guest org): follow the account its skype token belongs to.
+    if (user && !skypes.has(user.tid) && skypeOwner && people.has(skypeOwner)) {
+      return people.get(skypeOwner);
+    }
+    return user;
   };
 
   const serviceMap = () => {
@@ -137,6 +148,7 @@
       skype: skype ? Math.round((skype.exp - now) / 1000) : null,
       bearers: own,
       accounts: skypes.size,
+      authzCalls,
       chatService: baseOf('chatServiceAfd'),
       me: user,
       url: location.origin,
