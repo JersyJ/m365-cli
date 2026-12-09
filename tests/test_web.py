@@ -225,7 +225,7 @@ def test_slow_browser_call_is_not_retried(monkeypatch, tmp_path):
 
 
 class _RecordingCdp:
-    """Records DevTools calls; enough for TeamsSession._recover."""
+    """Records DevTools calls and evaluated scripts; enough for TeamsSession._recover."""
 
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -234,29 +234,35 @@ class _RecordingCdp:
         self.calls.append(method)
         return {}
 
+    def evaluate(self, expression: str, *, timeout: float = 30) -> object:
+        self.calls.append("evaluate:" + ("forget-skype" if "SKYPE-TOKEN" in expression else expression))
+        return 1
 
-def _recover_with(monkeypatch: pytest.MonkeyPatch, tmp_path, state: dict) -> list[str]:
+
+def _recover_with(monkeypatch: pytest.MonkeyPatch, tmp_path, state: dict, waited: float = 60) -> list[str]:
     from m365_cli.backends.teams.session import TeamsSession
 
     session = TeamsSession(BrowserConfig(port=1, profile_dir=tmp_path))
     monkeypatch.setattr(session, "_state", lambda cdp: state)
     cdp = _RecordingCdp()
-    session._recover(cdp, "https://teams.cloud.microsoft/", waited=60)
+    session._recover(cdp, "https://teams.cloud.microsoft/", waited=waited)
+    session._recover(cdp, "https://teams.cloud.microsoft/", waited=waited)
     return cdp.calls
 
 
-def test_teams_without_authz_call_clears_site_data_once(monkeypatch, tmp_path):
-    state = {"me": {"oid": "a"}, "skype": None, "accounts": 0, "authzCalls": 0}
-    assert _recover_with(monkeypatch, tmp_path, state) == ["Storage.clearDataForOrigin", "Page.navigate"]
+def test_teams_without_skype_token_drops_only_the_cached_token_once(monkeypatch, tmp_path):
+    calls = _recover_with(monkeypatch, tmp_path, {"me": {"oid": "a"}, "skype": None})
+    assert calls == ["evaluate:forget-skype", "Page.navigate"]
+    assert "Storage.clearDataForOrigin" not in calls
 
 
 @pytest.mark.parametrize(
-    "seen",
+    ("state", "waited"),
     [
-        {"accounts": 0, "authzCalls": 1},  # authz still in flight
-        {"accounts": 1, "authzCalls": 1},  # skype token for another tenant (guest organization)
+        ({"me": {"oid": "a"}, "skype": 3500}, 60),  # token already there
+        ({"me": None, "skype": None}, 60),  # not signed in (yet)
+        ({"me": {"oid": "a"}, "skype": None}, 5),  # too early
     ],
 )
-def test_teams_with_authz_call_keeps_the_sign_in(monkeypatch, tmp_path, seen):
-    state = {"me": {"oid": "a"}, "skype": None, **seen}
-    assert _recover_with(monkeypatch, tmp_path, state) == []
+def test_teams_recover_leaves_the_page_alone(monkeypatch, tmp_path, state, waited):
+    assert _recover_with(monkeypatch, tmp_path, state, waited) == []
