@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "m365": {
+      "command": "uv",
+      "args": ["run", "--quiet", "--frozen", "--directory", "${CLAUDE_PLUGIN_ROOT}", "m365", "mcp"]
+    }
+  }
+}
