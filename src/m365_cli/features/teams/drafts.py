@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,6 +26,26 @@ class DraftFile:
         self._path = path
         self._lock = threading.Lock()
 
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the lock of this process and, where the OS has it, a file lock shared by all processes.
+
+        The MCP servers and the CLI may send the same draft at the same time; only one may get it.
+        """
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with self._path.with_suffix(".lock").open("a") as handle:
+                try:
+                    import fcntl
+                except ImportError:
+                    yield
+                    return
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+
     def _load(self) -> dict[str, TeamsDraft]:
         if not self._path.exists():
             return {}
@@ -41,7 +63,7 @@ class DraftFile:
 
     def put(self, draft: TeamsDraft) -> None:
         """Save or replace a draft."""
-        with self._lock:
+        with self._locked():
             drafts = self._load()
             drafts[draft.id] = draft
             self._save(drafts)
@@ -52,7 +74,7 @@ class DraftFile:
         Raises:
             NotFoundError: Unknown, already sent, or older than 7 days.
         """
-        with self._lock:
+        with self._locked():
             draft = self._load().get(draft_id)
         if draft is None:
             raise NotFoundError("Unknown Teams draft (already sent, or older than 7 days). Draft it again.")
@@ -64,7 +86,7 @@ class DraftFile:
         Raises:
             NotFoundError: Unknown, already sent, or older than 7 days.
         """
-        with self._lock:
+        with self._locked():
             drafts = self._load()
             draft = drafts.pop(draft_id, None)
             if draft is not None:
@@ -75,7 +97,7 @@ class DraftFile:
 
     def remove(self, draft_id: str) -> None:
         """Delete a draft (after it was sent)."""
-        with self._lock:
+        with self._locked():
             drafts = self._load()
             if drafts.pop(draft_id, None) is not None:
                 self._save(drafts)

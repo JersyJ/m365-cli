@@ -60,6 +60,14 @@ _LIST_SIZE = 500
 _MENTIONS = "48:mentions"
 
 
+class _Progress:
+    """How far a send got: once a file may be in OneDrive, a failure must not bring the draft back."""
+
+    def __init__(self) -> None:
+        """Nothing has reached OneDrive yet."""
+        self.files_landed = False
+
+
 class _FilesLanded(BackendUnavailableError):
     """A send failed after a file reached OneDrive; the draft stays removed so nothing is duplicated."""
 
@@ -366,7 +374,8 @@ class TeamsService:
         if files:
             if target is not None and target.kind == "channel":
                 raise InvalidInputError("Sending files to a channel is not supported; use a chat.")
-            shared_with = recipients(members, self._is_me)
+            me = self._me
+            shared_with = recipients(members, lambda m: m.mri == me.mri or (not m.email and self._is_me(m)))
         draft = TeamsDraft(
             id=uuid.uuid4().hex,
             chat_id=target.id if target else "",
@@ -419,12 +428,12 @@ class TeamsService:
         contents = [read_unchanged(f) for f in draft.files]
         self._ctx.audit.guard("teams_send")
         draft = self._drafts.take(draft_id)
+        progress = _Progress()
         try:
-            target, message_id = self._deliver(draft, contents, send_at)
-        except _FilesLanded:
-            raise
+            target, message_id = self._deliver(draft, contents, send_at, progress)
         except BaseException:
-            self._drafts.put(draft)
+            if not progress.files_landed:
+                self._drafts.put(draft)
             raise
         when = f" (scheduled for {send_at:%Y-%m-%d %H:%M})" if send_at else ""
         names = f" [files: {', '.join(f.name for f in draft.files)}]" if draft.files else ""
@@ -435,7 +444,9 @@ class TeamsService:
             f" Message {ref}." if ref else ""
         )
 
-    def _deliver(self, draft: TeamsDraft, contents: list[bytes], send_at: datetime | None) -> tuple[str, str]:
+    def _deliver(
+        self, draft: TeamsDraft, contents: list[bytes], send_at: datetime | None, progress: _Progress
+    ) -> tuple[str, str]:
         """Create the chat if needed, upload and share the files, post (or schedule) the message.
 
         Returns the conversation target and the new message ID.
@@ -444,7 +455,7 @@ class TeamsService:
             _FilesLanded: Something failed after a file reached OneDrive (the message says what exists).
         """
         chat_id = draft.chat_id or self._start_chat(draft)
-        cards = self._upload_files(draft, contents) if draft.files else []
+        cards = self._upload_files(draft, contents, progress) if draft.files else []
         target = chat_id
         if draft.chat_kind == "channel" and draft.reply_to_id:
             target = f"{chat_id};messageid={draft.reply_to_id}"
@@ -471,21 +482,31 @@ class TeamsService:
             ) from exc
         return target, str(reply.get("OriginalArrivalTime") or "")
 
-    def _upload_files(self, draft: TeamsDraft, contents: list[bytes]) -> list[dict[str, Any]]:
+    def _upload_files(
+        self, draft: TeamsDraft, contents: list[bytes], progress: _Progress
+    ) -> list[dict[str, Any]]:
         """Upload each file to OneDrive and share it with the chat members; the cards for the message.
+
+        `progress.files_landed` is set as soon as an upload may have created a file, so a failure from
+        then on keeps the draft removed (a retry would duplicate files).
 
         Raises:
             _FilesLanded: A file failed once uploading had started; the message says what already exists.
         """
         drive = ChatFiles(self._session)
+        drive.site()
         cards: list[dict[str, Any]] = []
         for file, data in zip(draft.files, contents, strict=True):
             step = "upload"
+            progress.files_landed = True
             try:
                 item = drive.upload(file.name, data)
                 step = "share"
                 cards.append(rules.file_card(item, drive.share(item, draft.shared_with)))
             except M365Error as exc:
+                if not cards and step == "upload" and isinstance(exc, TeamsAuthError):
+                    progress.files_landed = False
+                    raise
                 done = [str(c["objectUrl"]) for c in cards]
                 lines = [
                     f"Sending stopped at {file.name} ({step} failed: {exc}). Nothing was posted to the chat."
@@ -496,7 +517,7 @@ class TeamsService:
                     )
                 where = f"your OneDrive folder '{CHAT_FOLDER}'"
                 lines.append(
-                    f"{file.name} is in {where} but not shared."
+                    f"{file.name} is in {where}; check who can open it there (Manage access)."
                     if step == "share"
                     else f"{file.name} may already be in {where}; check before you send it again."
                 )
@@ -749,21 +770,28 @@ class TeamsService:
         relative = urllib.parse.unquote(url[len(base) :].lstrip("/"))
         for prefix in ("Documents/", "Shared Documents/"):
             relative = relative.removeprefix(prefix)
-        path = f"/_api/v2.0/drive/root:/{urllib.parse.quote(relative)}:/content"
+        item = f"/_api/v2.0/drive/root:/{urllib.parse.quote(relative)}"
+        meta = self._session.request(base, f"{item}?$select=size,eTag", auth=(SHAREPOINT_AUD,)) or {}
+        size, etag = int(meta.get("size") or 0), str(meta.get("eTag") or "")
         data = bytearray()
-        while True:
-            end = len(data) + _DOWNLOAD_CHUNK - 1
+        while len(data) < size:
+            end = min(len(data) + _DOWNLOAD_CHUNK, size) - 1
+            headers = {"Range": f"bytes={len(data)}-{end}"} | ({"If-Match": etag} if etag else {})
             try:
                 part = self._session.download(
-                    base, path, auth=(SHAREPOINT_AUD,), headers={"Range": f"bytes={len(data)}-{end}"}
+                    base, f"{item}:/content", auth=(SHAREPOINT_AUD,), headers=headers
                 )
             except TeamsApiError as exc:
-                if exc.status == 416 and data:
-                    break
+                if exc.status == 412:
+                    raise BackendUnavailableError(
+                        f"{entry['name']} changed while downloading; try again."
+                    ) from exc
                 raise
+            if not data and len(part) == size:
+                return part
+            if len(part) != end - len(data) + 1:
+                raise BackendUnavailableError(f"{entry['name']} came back incomplete; try again.")
             data += part
-            if len(part) != _DOWNLOAD_CHUNK:
-                break
         return bytes(data)
 
     def _sharepoint_hosts(self) -> set[str]:

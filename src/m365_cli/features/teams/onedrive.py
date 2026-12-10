@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from m365_cli.backends.teams.session import TeamsAuthError, TeamsSession
-from m365_cli.core.errors import BackendUnavailableError, InvalidInputError
+from m365_cli.core.errors import BackendUnavailableError, InvalidInputError, M365Error
 from m365_cli.core.paths import local_path
 from m365_cli.features.teams.models import AttachedFile, Member
 
@@ -158,12 +158,16 @@ class ChatFiles:
         link = links[0]
         scope, kind = link["link"].get("scope"), link["link"].get("type")
         if scope != "users" or kind != "view" or set(link.get("roles") or ["read"]) != {"read"}:
-            drive = (item.get("parentReference") or {}).get("driveId")
-            self._request(
-                self.site(),
-                f"/_api/v2.0/drives/{drive}/items/{item.get('id')}/permissions/{link.get('id')}",
-                method="DELETE",
-            )
+            path = f"/_api/v2.0/sites/root/items/{unique}/driveItem/permissions/{link.get('id')}"
+            try:
+                self._request(self.site(), path, method="DELETE")
+            except M365Error as exc:
+                url = link["link"].get("webUrl")
+                raise BackendUnavailableError(
+                    f"OneDrive made a {scope}/{kind} link for {item.get('name')} ({url}) instead of a view "
+                    f"link for the chat members, and removing it failed ({exc}). Remove it in OneDrive under "
+                    "Manage access. Nothing was sent."
+                ) from exc
             raise BackendUnavailableError(
                 f"OneDrive made a {scope}/{kind} link for {item.get('name')} instead of a view link for the "
                 "chat members; it was removed and nothing was sent."

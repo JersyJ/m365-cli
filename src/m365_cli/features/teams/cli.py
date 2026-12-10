@@ -96,7 +96,10 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
         """List files shared in a chat, read one with --name, or save files (any type) with --save."""
         service = api()
         if save:
-            typer.echo(render.saved_files(service.save_files(chat, save, name=name)))
+            result = service.save_files(chat, save, name=name)
+            typer.echo(render.saved_files(result))
+            if result.failed:
+                raise typer.Exit(1)
             return
         if name:
             typer.echo(render.file_text(service.file_text(chat, name)))

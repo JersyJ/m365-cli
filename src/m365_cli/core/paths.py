@@ -43,7 +43,7 @@ def local_path(path: str) -> str:
         if not mount.is_dir():
             raise InvalidInputError(f"Windows path {p!r} cannot be used here; give a path on this machine.")
         p = str(mount / m.group(2).replace("\\", "/"))
-    return str(Path(p).expanduser().resolve())
+    return os.path.normpath(Path.cwd() / Path(p).expanduser())
 
 
 def safe_file_name(name: str) -> str:

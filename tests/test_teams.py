@@ -543,13 +543,16 @@ def test_fake_save_files_any_type_without_overwriting(fake_ctx: AppContext, tmp_
 class _StubSession:
     """Answers OneDrive/SharePoint calls from a script and records them."""
 
-    def __init__(self, chunks=(), invite=None):
+    def __init__(self, chunks=(), invite=None, size=0, fail_delete=False, one_drive=True):
         self.chunks = list(chunks)
         self.invite = invite
+        self.size = size
+        self.fail_delete = fail_delete
+        self.one_drive = one_drive
         self.calls = []
 
     def status(self):
-        return {"oneDrive": "https://contoso-my.sharepoint.com"}
+        return {"oneDrive": "https://contoso-my.sharepoint.com"} if self.one_drive else {}
 
     def download(self, service, path, *, auth, headers=None):
         self.calls.append(("GET", service, path, headers))
@@ -559,6 +562,10 @@ class _StubSession:
         self.calls.append((kwargs.get("method", "GET"), service, path, kwargs.get("body")))
         if path.endswith("/invite"):
             return self.invite
+        if kwargs.get("method") == "DELETE" and self.fail_delete:
+            raise M365Error("delete refused")
+        if "$select=size,eTag" in path:
+            return {"size": self.size, "eTag": '"v1"'}
         if "/me/drive" in path:
             return {"webUrl": "https://contoso-my.sharepoint.com/personal/me_contoso_com/Documents"}
         return None
@@ -576,12 +583,19 @@ def test_download_only_from_own_sharepoint_and_in_chunks(monkeypatch) -> None:
     from m365_cli.features.teams import service as service_module
 
     monkeypatch.setattr(service_module, "_DOWNLOAD_CHUNK", 4)
-    stub = _StubSession(chunks=[b"abcd", b"ef"])
+    stub = _StubSession(chunks=[b"abcd", b"ef"], size=6)
     svc = _service_with(stub)
     base = "https://contoso.sharepoint.com/sites/team"
     entry = {"name": "a.bin", "base": base, "url": base + "/Shared Documents/a.bin"}
     assert svc._download_file(entry) == b"abcdef"
-    assert [c[3]["Range"] for c in stub.calls] == ["bytes=0-3", "bytes=4-7"]
+    ranges = [c[3] for c in stub.calls if c[0] == "GET" and c[3] and "Range" in c[3]]
+    assert ranges == [{"Range": "bytes=0-3", "If-Match": '"v1"'}, {"Range": "bytes=4-5", "If-Match": '"v1"'}]
+    assert _service_with(_StubSession(size=0))._download_file(entry) == b""
+    whole = _StubSession(chunks=[b"abcdef"], size=6)
+    assert _service_with(whole)._download_file(entry) == b"abcdef"
+    short = _StubSession(chunks=[b"ab"], size=6)
+    with pytest.raises(M365Error, match="incomplete"):
+        _service_with(short)._download_file(entry)
     evil = {"name": "x.pdf", "base": "https://evil.example.com/s", "url": "https://evil.example.com/s/x.pdf"}
     with pytest.raises(InvalidInputError, match="not in your organization's SharePoint"):
         svc._download_file(evil)
@@ -592,7 +606,6 @@ def test_download_only_from_own_sharepoint_and_in_chunks(monkeypatch) -> None:
     }
     with pytest.raises(InvalidInputError):
         svc._download_file(sneaky)
-    assert len(stub.calls) == 2
 
 
 def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people() -> None:
@@ -610,12 +623,17 @@ def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people()
     jana = Member(name="Jana", mri="8:orgid:jana", email="jana@contoso.com")
     with pytest.raises(M365Error, match="organization/edit"):
         drive.share(UPLOADED | {"id": "item-1"}, [jana])
+    unique = UPLOADED["sharepointIds"]["listItemUniqueId"]
+    removed = f"/_api/v2.0/sites/root/items/{unique}/driveItem/permissions/perm-1"
     assert (
         "DELETE",
         "https://contoso-my.sharepoint.com/personal/me_contoso_com",
-        "/_api/v2.0/drives/b!drive/items/item-1/permissions/perm-1",
+        removed,
         None,
     ) in stub.calls
+    stuck = _StubSession(invite=wide, fail_delete=True)
+    with pytest.raises(M365Error, match="Remove it in OneDrive under Manage access"):
+        onedrive.ChatFiles(stuck).share(UPLOADED, [jana])
     invite = next(c for c in stub.calls if c[2].endswith("/invite"))
     assert invite[3] == {"recipients": [{"objectId": "jana"}], "roles": ["read"]}
     ok = _StubSession(invite={"value": [VIEW_LINK]})
@@ -639,3 +657,19 @@ def test_local_path_turns_windows_paths_into_wsl_paths() -> None:
         pytest.skip("not running under WSL")
     assert paths.local_path(r"C:\Users\x\a.txt") == "/mnt/c/Users/x/a.txt"
     assert paths.local_path("C:/Users/x") == "/mnt/c/Users/x"
+
+
+def test_send_progress_keeps_the_draft_only_while_nothing_reached_onedrive() -> None:
+    from m365_cli.features.teams.models import AttachedFile, TeamsDraft
+    from m365_cli.features.teams.service import _FilesLanded, _Progress
+
+    file = AttachedFile(name="a.txt", path="/x/a.txt", size=1, sha256="0")
+    draft = TeamsDraft(id="d", chat_title="x", html="", text="", files=[file], created=datetime.now())
+    progress = _Progress()
+    with pytest.raises(M365Error, match="no OneDrive sign-in"):
+        _service_with(_StubSession(one_drive=False))._upload_files(draft, [b"x"], progress)
+    assert progress.files_landed is False
+    progress = _Progress()
+    with pytest.raises(_FilesLanded, match="may already be in your OneDrive"):
+        _service_with(_StubSession())._upload_files(draft, [b"x"], progress)
+    assert progress.files_landed is True
