@@ -31,3 +31,25 @@ def local_path(path: str) -> str:
     if os.name == "nt":
         return to_windows_path(path)
     return str(Path(path.strip().strip('"')).expanduser())
+
+
+def safe_file_name(name: str) -> str:
+    """A file name without path parts or characters Windows refuses (names come from other people)."""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip().strip(".")
+    return name or "file"
+
+
+def save_new(directory: Path, name: str, data: bytes) -> Path:
+    """Write `data` to a new file in `directory`, never over an existing one ('a.pdf', 'a (1).pdf', ...)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    base = Path(safe_file_name(name))
+    path = directory / base
+    n = 1
+    while True:
+        try:
+            with path.open("xb") as handle:
+                handle.write(data)
+            return path
+        except FileExistsError:
+            path = directory / f"{base.stem} ({n}){base.suffix}"
+            n += 1

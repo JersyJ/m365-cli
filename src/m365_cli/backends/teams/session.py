@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+import urllib.parse
 from typing import Any, ClassVar, Literal
 
 from m365_cli.backends.browser.cdp import CdpConnection
@@ -18,6 +19,8 @@ _FORGET_SKYPE_TOKENS = """(() => {
   return keys.length;
 })()"""
 _MAX_RETRIES = 3
+_UPLOAD_CHUNK = 10 * 320 * 1024
+"""Bytes per upload-session request; SharePoint wants multiples of 320 KiB."""
 
 Auth = Literal["skype"] | str
 
@@ -79,11 +82,13 @@ class TeamsSession(PageSession):
         body: Any = None,
         auth: tuple[Auth, ...] = ("skype",),
         headers: dict[str, str] | None = None,
+        raw: bytes | None = None,
     ) -> Any:
         """Call one Teams service and return the parsed JSON body (None for an empty body).
 
-        `service` is a key of the Teams service map (e.g. 'chatServiceAfd', 'chatSvcAggAfd') or
-        'substrate' / 'presence'. `auth` lists 'skype' and/or bearer audiences.
+        `service` is a key of the Teams service map (e.g. 'chatServiceAfd', 'chatSvcAggAfd'),
+        'substrate' / 'presence', or a base URL. `auth` lists 'skype' and/or bearer audiences; `raw`
+        sends bytes as the body instead of JSON.
         429 answers are retried with the server's Retry-After; one 401 reloads Teams to renew tokens.
 
         Raises:
@@ -95,6 +100,8 @@ class TeamsSession(PageSession):
         payload = {"service": service, "path": path, "method": method, "body": body, "auth": list(auth)}
         if headers:
             payload["headers"] = headers
+        if raw is not None:
+            payload["bodyBase64"] = base64.b64encode(raw).decode()
         renewed = False
         for attempt in range(_MAX_RETRIES + 1):
             reply = self._call(payload)
@@ -120,6 +127,26 @@ class TeamsSession(PageSession):
                 continue
             return _result(status, str(reply.get("body") or ""), method, path)
         raise TeamsRateLimitError("Teams is rate-limiting requests (429). Wait a minute, then retry.")
+
+    def upload(self, upload_url: str, data: bytes) -> Any:
+        """Send bytes to an upload session in chunks and return the last answer (the new item).
+
+        The URL carries its own token, so no authorization header is sent.
+        """
+        parts = urllib.parse.urlsplit(upload_url)
+        service = f"https://{parts.hostname}"
+        reply: Any = None
+        for start in range(0, len(data), _UPLOAD_CHUNK):
+            chunk = data[start : start + _UPLOAD_CHUNK]
+            reply = self.request(
+                service,
+                f"{parts.path}?{parts.query}",
+                method="PUT",
+                raw=chunk,
+                auth=(),
+                headers={"Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{len(data)}"},
+            )
+        return reply
 
     def download(self, service: str, path: str, *, auth: tuple[Auth, ...]) -> bytes:
         """Download a binary file from a service (e.g. 'graph'); returns the raw bytes.

@@ -13,6 +13,7 @@ from m365_cli.core.doctext import extract_text
 from m365_cli.core.errors import BackendUnavailableError, InvalidInputError, M365Error, NotFoundError
 from m365_cli.core.markup import BodyFormat
 from m365_cli.core.paging import Page, take_page
+from m365_cli.core.paths import local_path, save_new
 from m365_cli.core.refs import BackendId
 from m365_cli.core.text import clean_body, one_line, truncate, with_signoff
 from m365_cli.core.timeutil import now
@@ -34,6 +35,13 @@ from m365_cli.features.teams.models import (
     TeamsImage,
     TeamsMessage,
 )
+from m365_cli.features.teams.onedrive import (
+    SHAREPOINT_AUD,
+    ChatFiles,
+    local_files,
+    read_unchanged,
+    recipients,
+)
 
 if TYPE_CHECKING:
     from m365_cli.core.context import AppContext
@@ -45,7 +53,6 @@ SUBSTRATE = "substrate"
 SUBSTRATE_AUD = "66a88757-258c-4c72-893c-3e8bed4d6899"
 SUBSTRATE_OFFICE = "https://substrate.office.com"
 PRESENCE = "presence"
-SHAREPOINT_AUD = "00000003-0000-0ff1-ce00-000000000000"
 _LIST_SIZE = 500
 _MENTIONS = "48:mentions"
 _FILE_SCAN = 40
@@ -307,10 +314,13 @@ class TeamsService:
         to: str | None = None,
         reply_to: str | None = None,
         body_format: BodyFormat = "markdown",
+        attachments: list[str] | None = None,
     ) -> TeamsDraft:
         """See `TeamsApi.draft`."""
-        rules.check_body(body)
-        body = with_signoff(body, self._ctx.settings.signoff)
+        files = local_files(attachments)
+        if body.strip() or not files:
+            rules.check_body(body)
+            body = with_signoff(body, self._ctx.settings.signoff)
         quote = ""
         target: Chat | None = None
         person: Member | None = None
@@ -338,9 +348,14 @@ class TeamsService:
             target = self._resolve(chat)
         else:
             raise InvalidInputError("Give chat, to, or reply_to.")
-        members = self._draft_members(target, person) if "@[" in body else []
+        members = self._draft_members(target, person) if "@[" in body or files else []
         mentions = rules.resolve_mentions(body, members)
-        content, text = rules.body_html(body, body_format, mentions)
+        content, text = rules.body_html(body, body_format, mentions) if body.strip() else ("", "")
+        shared_with: list[Member] = []
+        if files:
+            if target is not None and target.kind == "channel":
+                raise InvalidInputError("Sending files to a channel is not supported; use a chat.")
+            shared_with = recipients(members, self._me)
         draft = TeamsDraft(
             id=uuid.uuid4().hex,
             chat_id=target.id if target else "",
@@ -354,6 +369,8 @@ class TeamsService:
             reply_to_mri=reply_mri,
             reply_to_name=reply_name,
             mentions=mentions,
+            files=files,
+            shared_with=shared_with,
             created=now(),
         )
         self._drafts.put(draft)
@@ -385,22 +402,36 @@ class TeamsService:
         rules.check_protected(draft.chat_title, settings.teams_protected)
         if send_at is not None and send_at <= now():
             raise InvalidInputError("send_at is in the past.")
+        if draft.files and send_at is not None:
+            raise InvalidInputError("A message with files cannot be scheduled; send it now.")
+        contents = [read_unchanged(f) for f in draft.files]
         self._ctx.audit.guard("teams_send")
         chat_id = draft.chat_id or self._start_chat(draft)
+        cards = self._upload_files(draft, contents) if draft.files else []
         target = chat_id
         if draft.chat_kind == "channel" and draft.reply_to_id:
             target = f"{chat_id};messageid={draft.reply_to_id}"
         client_id = rules.client_message_id()
         payload = rules.message_payload(
-            draft.html, display_name=self._me.name, mentions=draft.mentions, client_id=client_id
+            draft.html, display_name=self._me.name, mentions=draft.mentions, client_id=client_id, files=cards
         )
         if send_at is None:
-            reply = (
-                self._session.request(
-                    CHAT, f"/v1/users/ME/conversations/{_q(target)}/messages", method="POST", body=payload
+            try:
+                reply = (
+                    self._session.request(
+                        CHAT, f"/v1/users/ME/conversations/{_q(target)}/messages", method="POST", body=payload
+                    )
+                    or {}
                 )
-                or {}
-            )
+            except M365Error as exc:
+                if not cards:
+                    raise
+                self._drafts.remove(draft.id)
+                uploaded = ", ".join(str(c["objectUrl"]) for c in cards)
+                raise BackendUnavailableError(
+                    f"The files were uploaded and shared ({uploaded}), but the message failed: {exc}. "
+                    "Not retried and the draft is removed, so nothing is sent twice."
+                ) from exc
         else:
             reply = (
                 self._session.request(
@@ -413,13 +444,37 @@ class TeamsService:
             )
         message_id = str(reply.get("OriginalArrivalTime") or "")
         when = f" (scheduled for {send_at:%Y-%m-%d %H:%M})" if send_at else ""
-        self._ctx.audit.record("teams_send", f"{draft.chat_title}{when}: {one_line(draft.text, 80)}")
+        names = f" [files: {', '.join(f.name for f in draft.files)}]" if draft.files else ""
+        self._ctx.audit.record("teams_send", f"{draft.chat_title}{when}: {one_line(draft.text, 80)}{names}")
         self._drafts.remove(draft.id)
         ref = self._refs.put(BackendId("p", message_id, target)) if message_id else ""
         verb = "Scheduled" if send_at else "Sent"
         return f"{verb} to {draft.chat_title} ({draft.chat_kind}){when}." + (
             f" Message {ref}." if ref else ""
         )
+
+    def _upload_files(self, draft: TeamsDraft, contents: list[bytes]) -> list[dict[str, Any]]:
+        """Upload each file to OneDrive and share it with the chat members; the cards for the message.
+
+        Raises:
+            BackendUnavailableError: A file failed after others were already uploaded (they are named).
+        """
+        drive = ChatFiles(self._session)
+        cards: list[dict[str, Any]] = []
+        uploaded: list[str] = []
+        for file, data in zip(draft.files, contents, strict=True):
+            try:
+                item = drive.upload(file.name, data)
+                uploaded.append(str(item.get("webUrl")))
+                cards.append(rules.file_card(item, drive.share(item, draft.shared_with)))
+            except M365Error as exc:
+                if not uploaded:
+                    raise
+                raise BackendUnavailableError(
+                    f"{file.name} failed ({exc}). Already in your OneDrive, but nothing was sent: "
+                    + ", ".join(uploaded)
+                ) from exc
+        return cards
 
     def _start_chat(self, draft: TeamsDraft) -> str:
         if draft.to is None:
@@ -587,6 +642,21 @@ class TeamsService:
         finally:
             temp.unlink(missing_ok=True)
         return FileText(name=match["name"], text=text, truncated=cut)
+
+    def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> list[str]:
+        """See `TeamsApi.save_files`."""
+        entries = [entry for _, entry in self._file_messages(chat)]
+        if name:
+            entries = [rules.pick_one(entries, name, "shared file", lambda e: e["name"])]
+        directory = Path(local_path(save_to))
+        saved: list[str] = []
+        seen: set[str] = set()
+        for entry in entries:
+            if entry["url"] in seen:
+                continue
+            seen.add(entry["url"])
+            saved.append(str(save_new(directory, entry["name"], self._download_file(entry))))
+        return saved
 
     def image(self, image_ref: str) -> TeamsImage:
         """See `TeamsApi.image`. Full size first; the scaled view when that is missing or too large."""

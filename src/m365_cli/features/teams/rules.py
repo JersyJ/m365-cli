@@ -430,7 +430,12 @@ def client_message_id() -> str:
 
 
 def message_payload(
-    content_html: str, *, display_name: str, mentions: Sequence[Member], client_id: str
+    content_html: str,
+    *,
+    display_name: str,
+    mentions: Sequence[Member],
+    client_id: str,
+    files: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Body of a chat-service send.
 
@@ -443,7 +448,68 @@ def message_payload(
         "contenttype": "text",
         "imdisplayname": display_name,
         "clientmessageid": client_id,
-        "properties": {"importance": "", "subject": "", "mentions": mentions_property(mentions)},
+        "properties": {
+            "importance": "",
+            "subject": "",
+            "mentions": mentions_property(mentions),
+            **({"files": json.dumps(list(files), ensure_ascii=False)} if files else {}),
+        },
+    }
+
+
+def file_card(item: dict[str, Any], permission: dict[str, Any] | None) -> dict[str, Any]:
+    """The `files` entry Teams writes for an uploaded chat file (recorded from Teams web, 2026-12-09).
+
+    `item` is the OneDrive upload answer (with `sharepointIds`); `permission` is the view link the
+    chat members got, or None when nobody else is in the chat.
+    """
+    ids = item.get("sharepointIds") or {}
+    unique = str(ids.get("listItemUniqueId") or "")
+    site = str(ids.get("siteUrl") or "").rstrip("/") + "/"
+    name = str(item.get("name") or "")
+    kind = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    url = str(item.get("webUrl") or "")
+    link = (permission or {}).get("link") or {}
+    return {
+        "@type": "http://schema.skype.com/File",
+        "version": 2,
+        "id": unique,
+        "itemid": unique,
+        "baseUrl": site,
+        "objectUrl": url,
+        "openUrl": None,
+        "type": kind,
+        "title": name,
+        "fileName": name,
+        "fileType": kind,
+        "state": "active",
+        "altText": None,
+        "chicletBreadcrumbs": None,
+        "providerData": "",
+        "botFileProperties": {},
+        "isUploadError": None,
+        "progressComplete": None,
+        "permissionScope": "SpecificPeople" if permission else None,
+        "filePreview": {"previewUrl": "", "previewHeight": 0, "previewWidth": 0},
+        "fileChicletState": {"serviceName": "p2p", "state": "active"},
+        "fileInfo": {
+            "itemId": str(item.get("id") or ""),
+            "fileUrl": url,
+            "siteUrl": site,
+            "serverRelativeUrl": "",
+            "shareUrl": str(link.get("webUrl") or ""),
+            "shareId": str((permission or {}).get("id") or ""),
+        },
+        "sharepointIds": {
+            "driveId": str((item.get("parentReference") or {}).get("driveId") or ""),
+            "listId": str(ids.get("listId") or ""),
+            "listItemUniqueId": unique,
+            "siteId": str(ids.get("siteId") or ""),
+            "siteUrl": str(ids.get("siteUrl") or ""),
+            "webId": str(ids.get("webId") or ""),
+        },
+        "publication": None,
+        "site": None,
     }
 
 

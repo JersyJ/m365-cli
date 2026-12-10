@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import hashlib
+import urllib.parse
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from m365_cli.backends.teams.session import TeamsAuthError, TeamsSession
+from m365_cli.core.errors import BackendUnavailableError, InvalidInputError
+from m365_cli.core.paths import local_path
+from m365_cli.features.teams.models import AttachedFile, Member
+
+SHAREPOINT_AUD = "00000003-0000-0ff1-ce00-000000000000"
+CHAT_FOLDER = "Microsoft Teams Chat Files"
+"""The OneDrive folder Teams puts chat files in."""
+MAX_FILE = 250 * 1024 * 1024
+"""Largest file we send; the bytes travel base64-encoded through the browser tab in chunks."""
+SIMPLE_UPLOAD = 4 * 1024 * 1024
+"""Files up to this size go up in one request, as Teams does; larger ones through an upload session."""
+_ORGID = "8:orgid:"
+
+
+def local_files(paths: Iterable[str] | None) -> list[AttachedFile]:
+    """The files to attach, checked and pinned (size, SHA-256) when the draft is made.
+
+    Raises:
+        InvalidInputError: A file is missing, empty or larger than MAX_FILE.
+    """
+    files = []
+    for raw in paths or []:
+        path = Path(local_path(raw))
+        if not path.is_file():
+            raise InvalidInputError(f"File not found: {path}")
+        size = path.stat().st_size
+        if size == 0:
+            raise InvalidInputError(f"{path.name} is empty.")
+        if size > MAX_FILE:
+            limit = MAX_FILE // 2**20
+            raise InvalidInputError(f"{path.name} is larger than {limit} MB; share a link instead.")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        files.append(AttachedFile(name=path.name, path=str(path), size=size, sha256=digest))
+    return files
+
+
+def read_unchanged(file: AttachedFile) -> bytes:
+    """The file's bytes, refused when it changed since the draft was made.
+
+    Raises:
+        InvalidInputError: The file is gone or its content differs from the previewed one.
+    """
+    try:
+        data = Path(file.path).read_bytes()
+    except OSError as exc:
+        raise InvalidInputError(f"{file.name} cannot be read any more: {exc}") from exc
+    if hashlib.sha256(data).hexdigest() != file.sha256:
+        raise InvalidInputError(f"{file.name} changed after the draft was made. Draft it again.")
+    return data
+
+
+def recipients(members: Iterable[Member], me: Member) -> list[Member]:
+    """The chat members who get view access: everyone but me, all in my organization.
+
+    Raises:
+        InvalidInputError: A member is a guest or federated user, whom an organization link cannot reach.
+    """
+    others = [m for m in members if m.mri != me.mri]
+    outside = [m.name or m.mri for m in others if not m.mri.startswith(_ORGID)]
+    if outside:
+        raise InvalidInputError(
+            "Files can only be shared with people in your organization; not with " + ", ".join(outside) + "."
+        )
+    return others
+
+
+class ChatFiles:
+    """Upload chat files to the user's OneDrive and share them, the way Teams web does."""
+
+    def __init__(self, session: TeamsSession) -> None:
+        """Use the Teams tab's SharePoint token through `session`."""
+        self._session = session
+        self._site = ""
+
+    def site(self) -> str:
+        """The user's OneDrive site URL, e.g. https://contoso-my.sharepoint.com/personal/jane_contoso_com.
+
+        Raises:
+            TeamsAuthError: Teams has not signed in to OneDrive in this browser yet.
+        """
+        if not self._site:
+            host = str((self._session.status() or {}).get("oneDrive") or "")
+            if not host:
+                raise TeamsAuthError(
+                    "Teams has no OneDrive sign-in in this browser yet. Open Files in the Teams window once, "
+                    "then retry."
+                )
+            drive = self._request(host, "/_api/v2.0/me/drive?$select=webUrl") or {}
+            web = str(drive.get("webUrl") or "")
+            if "/personal/" not in web:
+                raise TeamsAuthError(f"OneDrive did not return your personal site (got {web or 'nothing'}).")
+            self._site = web.rsplit("/", 1)[0]
+        return self._site
+
+    def upload(self, name: str, data: bytes) -> dict[str, Any]:
+        """Upload into the chat files folder; a name already taken gets a new one, never a replacement."""
+        site = self.site()
+        target = urllib.parse.quote(f"{CHAT_FOLDER}/{name}")
+        if len(data) <= SIMPLE_UPLOAD:
+            item = self._request(
+                site,
+                f"/_api/v2.0/drive/root:/{target}:/content?@name.conflictBehavior=rename&$select=*,sharepointIds",
+                method="PUT",
+                raw=data,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+        else:
+            upload = self._request(
+                site,
+                f"/_api/v2.0/drive/root:/{target}:/createUploadSession",
+                method="POST",
+                body={"item": {"@name.conflictBehavior": "rename"}},
+            )
+            item = self._session.upload(str((upload or {}).get("uploadUrl") or ""), data)
+        item = item or {}
+        if not item.get("sharepointIds"):
+            path = f"/_api/v2.0/drive/items/{item.get('id')}?$select=*,sharepointIds"
+            item = self._request(site, path) or {}
+        if not (item.get("sharepointIds") or {}).get("listItemUniqueId") or not item.get("webUrl"):
+            raise BackendUnavailableError(f"OneDrive did not confirm the upload of {name}.")
+        return item
+
+    def share(self, item: dict[str, Any], people: list[Member]) -> dict[str, Any] | None:
+        """Give `people` view access through a 'specific people' link; None when nobody else is in it."""
+        if not people:
+            return None
+        unique = item["sharepointIds"]["listItemUniqueId"]
+        reply = self._request(
+            self.site(),
+            f"/_api/v2.0/sites/root/items/{unique}/driveItem/invite",
+            method="POST",
+            body={
+                "recipients": [{"objectId": m.mri.removeprefix(_ORGID)} for m in people],
+                "roles": ["read"],
+            },
+            headers={"Prefer": "ReturnSpecificErrorCode,getDefaultLink"},
+        )
+        links = [p for p in (reply or {}).get("value") or [] if (p.get("link") or {}).get("webUrl")]
+        if not links:
+            raise BackendUnavailableError(f"OneDrive did not return a sharing link for {item.get('name')}.")
+        return links[0]
+
+    def _request(self, base: str, path: str, **kwargs: Any) -> Any:
+        return self._session.request(base, path, auth=(SHAREPOINT_AUD,), **kwargs)

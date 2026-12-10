@@ -7,10 +7,11 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent
 
+from m365_cli.core import paths
 from m365_cli.core.config import Settings
 from m365_cli.core.context import AppContext
 from m365_cli.core.errors import InvalidInputError
-from m365_cli.features.teams import rules
+from m365_cli.features.teams import onedrive, render, rules
 from m365_cli.features.teams.api import teams_api
 from m365_cli.features.teams.models import Member
 from m365_cli.mcp_server import build_server
@@ -406,3 +407,128 @@ def test_briefing_skips_disabled(tmp_path: Any) -> None:
         assert "Teams" in text and "Unread mail" not in text and "meetings" not in text
     finally:
         ctx.close()
+
+
+UPLOADED = {
+    "id": "01SUTO454R5ZJ67U7I5VALAJA5B55ORC6C",
+    "name": "notes.MD",
+    "webUrl": "https://contoso-my.sharepoint.com/personal/me_contoso_com/Documents/Microsoft%20Teams%20Chat%20Files/notes.MD",
+    "parentReference": {"driveId": "b!drive"},
+    "sharepointIds": {
+        "listId": "list-1",
+        "listItemUniqueId": "ef53ee91-e8d3-40ed-b024-1d0f7ae88bc2",
+        "siteId": "site-1",
+        "siteUrl": "https://contoso-my.sharepoint.com/personal/me_contoso_com",
+        "webId": "web-1",
+    },
+}
+VIEW_LINK = {
+    "id": "65e33777-45a9-484c-b3a7-445cbaeba3d2",
+    "roles": ["read"],
+    "link": {
+        "scope": "users",
+        "type": "view",
+        "webUrl": "https://contoso-my.sharepoint.com/:t:/p/me/IQCR?email=x",
+    },
+}
+
+
+def test_file_card_matches_what_teams_web_sends() -> None:
+    card = rules.file_card(UPLOADED, VIEW_LINK)
+    assert card["@type"] == "http://schema.skype.com/File" and card["version"] == 2
+    assert card["id"] == card["itemid"] == "ef53ee91-e8d3-40ed-b024-1d0f7ae88bc2"
+    assert card["fileName"] == card["title"] == "notes.MD" and card["fileType"] == card["type"] == "md"
+    assert card["baseUrl"] == "https://contoso-my.sharepoint.com/personal/me_contoso_com/"
+    assert card["objectUrl"] == card["fileInfo"]["fileUrl"] == UPLOADED["webUrl"]
+    assert card["fileInfo"]["itemId"] == UPLOADED["id"]
+    assert card["fileInfo"]["shareUrl"] == VIEW_LINK["link"]["webUrl"]
+    assert card["fileInfo"]["shareId"] == VIEW_LINK["id"]
+    assert card["permissionScope"] == "SpecificPeople"
+    assert card["sharepointIds"]["driveId"] == "b!drive"
+    assert rules.file_entries({"files": json.dumps([card])})[0]["url"] == UPLOADED["webUrl"]
+    alone = rules.file_card(UPLOADED, None)
+    assert alone["permissionScope"] is None and alone["fileInfo"]["shareUrl"] == ""
+
+
+def test_message_payload_carries_files_only_when_given() -> None:
+    card = rules.file_card(UPLOADED, VIEW_LINK)
+    payload = rules.message_payload("", display_name="Alex", mentions=[], client_id="1", files=[card])
+    assert payload["content"] == ""
+    assert json.loads(payload["properties"]["files"])[0]["fileName"] == "notes.MD"
+    assert (
+        "files"
+        not in rules.message_payload("<p>x</p>", display_name="A", mentions=[], client_id="2")["properties"]
+    )
+
+
+def test_local_files_pin_content_and_refuse_changes(tmp_path) -> None:
+    path = tmp_path / "report.zip"
+    path.write_bytes(b"PK first")
+    (file,) = onedrive.local_files([str(path)])
+    assert (file.name, file.size) == ("report.zip", 8)
+    assert onedrive.read_unchanged(file) == b"PK first"
+    path.write_bytes(b"PK other")
+    with pytest.raises(InvalidInputError, match="changed after the draft"):
+        onedrive.read_unchanged(file)
+    with pytest.raises(InvalidInputError, match="not found"):
+        onedrive.local_files([str(tmp_path / "missing.txt")])
+    (tmp_path / "empty.txt").write_bytes(b"")
+    with pytest.raises(InvalidInputError, match="empty"):
+        onedrive.local_files([str(tmp_path / "empty.txt")])
+
+
+def test_recipients_skip_me_and_refuse_people_outside_the_organization() -> None:
+    me = Member(name="Me", mri="8:orgid:me")
+    jana = Member(name="Jana", mri="8:orgid:jana")
+    assert onedrive.recipients([me, jana], me) == [jana]
+    assert onedrive.recipients([me], me) == []
+    with pytest.raises(InvalidInputError, match="Guest"):
+        onedrive.recipients([me, Member(name="Guest", mri="8:live:guest")], me)
+
+
+def test_save_new_never_overwrites_and_cleans_names(tmp_path) -> None:
+    first = paths.save_new(tmp_path, "a.pdf", b"1")
+    second = paths.save_new(tmp_path, "a.pdf", b"2")
+    odd = paths.save_new(tmp_path, "..\\x/y:z?.txt", b"3")
+    assert (first.name, second.name) == ("a.pdf", "a (1).pdf")
+    assert first.read_bytes() == b"1" and second.read_bytes() == b"2"
+    assert odd.parent == tmp_path and odd.name == "_x_y_z_.txt"
+
+
+def test_fake_draft_with_files_previews_access_and_sends(fake_ctx: AppContext, tmp_path) -> None:
+    api = teams_api(fake_ctx)
+    report = tmp_path / "report.zip"
+    report.write_bytes(b"PK")
+    draft = api.draft("", chat="Platform squad", attachments=[str(report)])
+    assert [f.name for f in draft.files] == ["report.zip"]
+    assert sorted(m.name for m in draft.shared_with) == ["Eva Horáková", "Jana Nováková", "Petr Svoboda"]
+    preview = render.draft(draft)
+    assert "report.zip (1 KB)" in preview and "View access for:" in preview and "(no text)" in preview
+    with pytest.raises(InvalidInputError, match="cannot be scheduled"):
+        api.send(draft.ref, send_at=datetime(2026, 11, 10, 9, 0))
+    assert "Sent to Platform squad" in api.send(draft.ref)
+    assert "report.zip" in [f.name for f in api.files("Platform squad")]
+
+
+def test_fake_files_refused_for_channels_and_changed_content(fake_ctx: AppContext, tmp_path) -> None:
+    api = teams_api(fake_ctx)
+    path = tmp_path / "a.txt"
+    path.write_text("one")
+    channel = next(c for c in api.chats(kind="channel").items)
+    with pytest.raises(InvalidInputError, match="channel"):
+        api.draft("x", chat=channel.ref, attachments=[str(path)])
+    draft = api.draft("see file", chat="Platform squad", attachments=[str(path)])
+    path.write_text("two")
+    with pytest.raises(InvalidInputError, match="changed after the draft"):
+        api.send(draft.ref)
+    with pytest.raises(InvalidInputError, match="empty"):
+        api.draft("   ", chat="Platform squad")
+
+
+def test_fake_save_files_any_type_without_overwriting(fake_ctx: AppContext, tmp_path) -> None:
+    api = teams_api(fake_ctx)
+    first = api.save_files("Platform squad", str(tmp_path), name="deploy-key")
+    again = api.save_files("Platform squad", str(tmp_path))
+    assert [p.rsplit("/", 1)[-1] for p in first] == ["deploy-key.txt"]
+    assert [p.rsplit("/", 1)[-1] for p in again] == ["deploy-key (1).txt"]
+    assert (tmp_path / "deploy-key.txt").read_text().startswith("DEPLOY_ENV=prod")

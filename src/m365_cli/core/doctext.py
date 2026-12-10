@@ -14,7 +14,7 @@ from m365_cli.core.errors import InvalidInputError
 TEXT_SUFFIXES = frozenset(
     {".txt", ".csv", ".md", ".json", ".xml", ".log", ".yaml", ".yml", ".html", ".htm", ".ics"}
 )
-SUPPORTED = "PDF, DOCX, PPTX, XLSX and plain-text files"
+SUPPORTED = "PDF, DOCX, PPTX, XLSX and plain-text files (.txt, .md, .csv, .json, .xml, .yaml, .log, .html)"
 
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _DRAWING_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"

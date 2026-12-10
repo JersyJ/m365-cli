@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from m365_cli.backends.fake.state import FakeChat, FakeState, FakeTeamsMessage, Outgoing
 from m365_cli.core.errors import InvalidInputError, NotFoundError
 from m365_cli.core.markup import BodyFormat
 from m365_cli.core.paging import Page, take_page
+from m365_cli.core.paths import local_path, save_new
 from m365_cli.core.refs import BackendId
 from m365_cli.core.text import one_line, truncate, with_signoff
 from m365_cli.core.timeutil import now
@@ -27,6 +29,7 @@ from m365_cli.features.teams.models import (
     TeamsImage,
     TeamsMessage,
 )
+from m365_cli.features.teams.onedrive import local_files, read_unchanged, recipients
 
 if TYPE_CHECKING:
     from m365_cli.core.context import AppContext
@@ -115,6 +118,15 @@ class FakeTeamsService:
                 out.append(SharedFile(name=name, file_type=suffix, who=m.sender, time=m.time))
         return out[:limit]
 
+    def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> list[str]:
+        """See `TeamsApi.save_files`; a fake file holds its text, or the file name when it has none."""
+        c = self._fake_chat(self._resolve(chat).id)
+        names = list(dict.fromkeys(n for m in reversed(c.messages) for n in m.files))
+        if name:
+            names = [rules.pick_one(names, name, "shared file", lambda n: n)]
+        directory = Path(local_path(save_to))
+        return [str(save_new(directory, n, (self._state.teams_files.get(n) or n).encode())) for n in names]
+
     def file_text(self, chat: str, name: str) -> FileText:
         """See `TeamsApi.file_text`."""
         c = self._fake_chat(self._resolve(chat).id)
@@ -197,10 +209,13 @@ class FakeTeamsService:
         to: str | None = None,
         reply_to: str | None = None,
         body_format: BodyFormat = "markdown",
+        attachments: list[str] | None = None,
     ) -> TeamsDraft:
         """See `TeamsApi.draft`."""
-        rules.check_body(body)
-        body = with_signoff(body, self._ctx.settings.signoff)
+        files = local_files(attachments)
+        if body.strip() or not files:
+            rules.check_body(body)
+            body = with_signoff(body, self._ctx.settings.signoff)
         target: FakeChat | None = None
         person: Member | None = None
         quote = reply_quote = ""
@@ -228,7 +243,12 @@ class FakeTeamsService:
         else:
             members = [m for m in (person, self._me()) if m]
         mentions = rules.resolve_mentions(body, members)
-        content, text = rules.body_html(body, body_format, mentions)
+        content, text = rules.body_html(body, body_format, mentions) if body.strip() else ("", "")
+        shared_with: list[Member] = []
+        if files:
+            if target is not None and target.kind == "channel":
+                raise InvalidInputError("Sending files to a channel is not supported; use a chat.")
+            shared_with = recipients(members, self._me())
         draft = TeamsDraft(
             id=uuid.uuid4().hex,
             chat_id=target.id if target else "",
@@ -242,6 +262,8 @@ class FakeTeamsService:
             reply_to_mri=reply.sender_mri if reply else "",
             reply_to_name=reply.sender if reply else "",
             mentions=mentions,
+            files=files,
+            shared_with=shared_with,
             created=now(),
         )
         with self._store.edit() as state:
@@ -271,6 +293,10 @@ class FakeTeamsService:
         rules.check_protected(draft.chat_title, self._ctx.settings.teams_protected)
         if send_at is not None and send_at <= now():
             raise InvalidInputError("send_at is in the past.")
+        if draft.files and send_at is not None:
+            raise InvalidInputError("A message with files cannot be scheduled; send it now.")
+        for file in draft.files:
+            read_unchanged(file)
         self._ctx.audit.guard("teams_send")
         with self._store.edit() as state:
             chat_id = draft.chat_id
@@ -285,7 +311,13 @@ class FakeTeamsService:
             if send_at is None:
                 chat = next(c for c in state.teams_chats if c.id == chat_id)
                 chat.messages.append(
-                    FakeTeamsMessage(id=message_id, sender=state.me.name, time=now(), html=draft.html)
+                    FakeTeamsMessage(
+                        id=message_id,
+                        sender=state.me.name,
+                        time=now(),
+                        html=draft.html,
+                        files=[f.name for f in draft.files],
+                    )
                 )
             state.outbox.append(
                 Outgoing(

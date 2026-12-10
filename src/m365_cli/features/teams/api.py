@@ -59,12 +59,14 @@ class TeamsApi(Protocol):
         to: str | None = None,
         reply_to: str | None = None,
         body_format: BodyFormat = "markdown",
+        attachments: list[str] | None = None,
     ) -> TeamsDraft:
         """Save a message locally (not sent) and return it for the preview.
 
         Give `chat`, or `to` (a person: their 1:1 chat, created on send when there is none yet), or
         only `reply_to` (a message ref; the reply goes to its chat and quotes it). `@[Name]` in the
-        body mentions that chat member.
+        body mentions that chat member. `attachments` are local files; on send they are uploaded to
+        the sender's OneDrive and shared (view only) with the chat's members. The body may then be empty.
         """
         ...
 
@@ -101,8 +103,15 @@ class TeamsApi(Protocol):
         """Files shared in a chat's recent messages (newest first)."""
         ...
 
+    def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> list[str]:
+        """Save a shared file (by name), or every file in the chat's recent messages, into `save_to`.
+
+        Any file type; existing files are never overwritten. Returns the saved paths.
+        """
+        ...
+
     def file_text(self, chat: str, name: str) -> FileText:
-        """Extract the text of a shared file (PDF, DOCX, PPTX, XLSX or plain text) by name.
+        """Extract the text of a shared file (PDF, DOCX, PPTX, XLSX or plain text such as .md) by name.
 
         Raises:
             InvalidInputError: No file (or several) match the name, or the type is unsupported.
