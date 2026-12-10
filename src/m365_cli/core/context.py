@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from m365_cli.core.audit import AuditLog
@@ -65,10 +66,13 @@ class AppContext:
         from m365_cli.backends.browser import BrowserConfig
 
         s = self.settings
+        named = s.teams_browser in ("chrome", "edge")
+        profile = "edge-teams" if s.teams_browser == "edge" else "chrome-teams"
         return BrowserConfig(
             port=s.teams_port,
-            profile_dir=s.teams_profile_dir or s.data_dir / "chrome-teams",
-            executable=s.teams_browser,
+            profile_dir=s.teams_profile_dir or s.data_dir / profile,
+            executable=Path(s.teams_browser) if s.teams_browser and not named else None,
+            browser=s.teams_browser if named else None,
             window=s.teams_window,
         )
 

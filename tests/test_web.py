@@ -266,3 +266,33 @@ def test_teams_without_skype_token_drops_only_the_cached_token_once(monkeypatch,
 )
 def test_teams_recover_leaves_the_page_alone(monkeypatch, tmp_path, state, waited):
     assert _recover_with(monkeypatch, tmp_path, state, waited) == []
+
+
+@pytest.mark.parametrize(
+    ("teams_browser", "executable", "browser", "profile"),
+    [
+        (None, None, None, "chrome-teams"),
+        ("chrome", None, "chrome", "chrome-teams"),
+        ("edge", None, "edge", "edge-teams"),
+        ("/opt/my-browser", "/opt/my-browser", None, "chrome-teams"),
+    ],
+)
+def test_teams_browser_setting(tmp_path, teams_browser, executable, browser, profile):
+    from pathlib import Path
+
+    from m365_cli.core.config import Settings
+
+    config = AppContext(Settings(data_dir=tmp_path, teams_browser=teams_browser))._browser()
+    assert config.executable == (Path(executable) if executable else None)
+    assert config.browser == browser
+    assert config.profile_dir == tmp_path / profile
+
+
+def test_browser_candidates_only_of_the_chosen_browser(monkeypatch):
+    from m365_cli.backends.browser import session
+
+    monkeypatch.setattr(session.os, "name", "posix")
+    monkeypatch.setattr(session.shutil, "which", lambda name: "/usr/bin/" + name)
+    assert [p.name for p in session.browser_candidates("edge")] == ["microsoft-edge", "microsoft-edge-stable"]
+    names = [p.name for p in session.browser_candidates()]
+    assert (names[0], names[-1]) == ("google-chrome", "microsoft-edge-stable")

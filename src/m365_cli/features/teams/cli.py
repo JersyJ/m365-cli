@@ -138,6 +138,9 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
         ] = False,
     ) -> None:
         """Start the Teams browser if needed and show its sign-in state (no token values)."""
+        if install_sso and get_ctx().settings.teams_browser == "edge":
+            typer.echo("Edge has Microsoft single sign-on built in; no extension is needed.")
+            return
         if install_sso:
             get_ctx().teams.open_sso_install()
             typer.echo(

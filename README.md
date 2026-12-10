@@ -99,9 +99,9 @@ For a search across both mail and Teams, the agent combines `mail_find` and `tea
 
 ### What you need
 
-* **Google Chrome** ([google.com/chrome](https://www.google.com/chrome/)). The tool drives Outlook on the web and Teams in a separate Chrome profile.
+* **Google Chrome** ([google.com/chrome](https://www.google.com/chrome/)) or **Microsoft Edge**. The tool drives Outlook on the web and Teams in a separate browser profile. To use Edge, set `teams_browser = "edge"` (see [Settings](#settings)).
 * **Classic Outlook**, signed in, only with `backend = "outlook"`.
-* The **Microsoft Single Sign On** Chrome extension ([web store](https://chromewebstore.google.com/detail/microsoft-single-sign-on/ppnbnpeolgkicgegkbkbjmhlideopiji)), only for Teams. On a work-joined (Entra/Intune) PC it is usually installed for you, and it signs Teams in automatically with your Windows login — no password prompt.
+* Chrome only: the **Microsoft Single Sign On** Chrome extension ([web store](https://chromewebstore.google.com/detail/microsoft-single-sign-on/ppnbnpeolgkicgegkbkbjmhlideopiji)), only for Teams. On a work-joined (Entra/Intune) PC it is usually installed for you, and it signs Teams in automatically with your Windows login — no password prompt. Edge has this sign-in built in.
 
 ### First-time install
 
@@ -125,7 +125,7 @@ For a search across both mail and Teams, the agent combines `mail_find` and `tea
    m365 mail list -n 5
    ```
 
-4. Teams (optional): run `m365 teams browser` once to check the sign-in. The tool uses its own Chrome profile in `%LOCALAPPDATA%\m365-cli\chrome-teams`, started off-screen (see `teams_window`). On a work-joined (Intune) PC the Single Sign On extension is force-installed by policy into every profile, so Teams signs in by itself — the output shows `"skype"` and `"me"` when it is ready. Without that policy the fresh profile has no extension: run `m365 teams browser --install-sso` to open its Web Store page in that profile and add it with one click, or simply sign in once with your work account in the window the tool shows.
+4. Teams (optional): run `m365 teams browser` once to check the sign-in. The tool uses its own browser profile in `%LOCALAPPDATA%\m365-cli\chrome-teams` (`edge-teams` with Edge), started off-screen (see `teams_window`). On a work-joined (Intune) PC the Single Sign On extension is force-installed by policy into every profile, so Teams signs in by itself — the output shows `"skype"` and `"me"` when it is ready. Without that policy the fresh profile has no extension: run `m365 teams browser --install-sso` to open its Web Store page in that profile and add it with one click, or simply sign in once with your work account in the window the tool shows.
 
    Later Teams commands start the browser by themselves. Keep it open if you use Teams often: a cold start takes about 20 seconds.
 
@@ -220,7 +220,8 @@ teams_port = 9222
 | `max_sends_per_minute` | Send limit for mail, invitations and Teams messages (default 5). |
 | `teams_protected` | Teams chat titles that the tool never sends to. `*` is a wildcard. |
 | `teams_port` | DevTools port of the browser for Teams and Outlook on the web, on 127.0.0.1 (default 9222). |
-| `teams_browser`, `teams_profile_dir` | Browser executable (default: Chrome, then Edge) and its profile directory. |
+| `teams_browser` | `"chrome"`, `"edge"`, or the path of the browser executable. Default: Chrome, then Edge. |
+| `teams_profile_dir` | Profile directory of that browser. Default: `chrome-teams` in the data folder, `edge-teams` with `teams_browser = "edge"`. A new profile needs one sign-in. |
 | `teams_window` | Where the browser window starts: `"offscreen"` (default), `"minimized"` (in the taskbar) or `"normal"`. The tool shows it for a sign-in. |
 
 ## More documentation

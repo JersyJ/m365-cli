@@ -69,8 +69,9 @@ class Settings(BaseModel):
         teams_protected = ["All Company*", "*Announcements*"]
 
     Browser (Teams and the web backend): `teams_port` is the DevTools port of the dedicated browser,
-    `teams_browser` its executable (default: Chrome, then Edge), `teams_profile_dir` its profile
-    (default: data_dir / chrome-teams), `teams_window` where its window starts ("offscreen",
+    `teams_browser` which browser: "chrome", "edge" or the path of its executable (default: Chrome,
+    then Edge), `teams_profile_dir` its profile (default: data_dir / edge-teams for "edge", else
+    data_dir / chrome-teams), `teams_window` where its window starts ("offscreen",
     "minimized" or "normal"), and `teams_protected` lists chat titles ('*' wildcards) the tool never
     sends to.
     """
@@ -91,7 +92,7 @@ class Settings(BaseModel):
     max_sends_per_minute: int = Field(default=5, ge=1, le=60)
     data_dir: Path = Field(default_factory=data_dir)
     teams_port: int = Field(default=9222, ge=1024, le=65535)
-    teams_browser: Path | None = None
+    teams_browser: str | None = None
     teams_profile_dir: Path | None = None
     teams_window: Window = "offscreen"
     teams_protected: list[str] = Field(default_factory=list)

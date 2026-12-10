@@ -23,14 +23,14 @@ LOGIN_HOSTS = ("login.microsoftonline.com", "login.microsoft.com", "login.live.c
 HOOK_VERSION = 13
 _START_WAIT = 25
 _READY_WAIT = 60
-_LINUX_BROWSERS = (
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-    "microsoft-edge",
-    "microsoft-edge-stable",
-)
+_LINUX_BROWSERS = {
+    "chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+    "edge": ("microsoft-edge", "microsoft-edge-stable"),
+}
+_WINDOWS_BROWSERS = {
+    "chrome": r"Google\Chrome\Application\chrome.exe",
+    "edge": r"Microsoft\Edge\Application\msedge.exe",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,23 +40,29 @@ class BrowserConfig:
     Attributes:
         port: DevTools port on 127.0.0.1.
         profile_dir: Browser profile used only by this tool.
-        executable: Chrome or Edge executable; None = find Chrome, then Edge.
+        executable: Browser executable; None = find `browser`.
+        browser: "chrome" or "edge" to find; None = Chrome, then Edge.
         window: Where the window starts: "offscreen", "minimized" or "normal".
     """
 
     port: int
     profile_dir: Path
     executable: Path | None = None
+    browser: str | None = None
     window: str = "offscreen"
 
 
-def browser_candidates() -> list[Path]:
-    """Chrome and Edge executables to try, Chrome first (Windows install folders, or the PATH elsewhere)."""
+def browser_candidates(browser: str | None = None) -> list[Path]:
+    """Executables of `browser` ("chrome" or "edge"; None = both, Chrome first) to try.
+
+    Windows install folders, or the PATH elsewhere.
+    """
+    kinds = [browser] if browser else ["chrome", "edge"]
     if os.name != "nt":
-        return [Path(found) for name in _LINUX_BROWSERS if (found := shutil.which(name))]
+        names = [name for kind in kinds for name in _LINUX_BROWSERS[kind]]
+        return [Path(found) for name in names if (found := shutil.which(name))]
     roots = [os.environ.get(v, "") for v in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
-    names = [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"]
-    return [Path(root) / name for name in names for root in roots if root]
+    return [Path(root) / _WINDOWS_BROWSERS[kind] for kind in kinds for root in roots if root]
 
 
 def _hook_source() -> str:
@@ -238,9 +244,11 @@ class PageSession:
             raise BackendUnavailableError(f"Cannot open a {self.app} tab: {exc}") from exc
 
     def _start_browser(self) -> None:
-        executable = self._config.executable or next((p for p in browser_candidates() if p.exists()), None)
+        found = (p for p in browser_candidates(self._config.browser) if p.exists())
+        executable = self._config.executable or next(found, None)
         if executable is None or not executable.exists():
-            raise BackendUnavailableError("Chrome or Edge not found; set teams_browser in config.toml.")
+            wanted = {"chrome": "Chrome", "edge": "Edge"}.get(self._config.browser or "", "Chrome or Edge")
+            raise BackendUnavailableError(f"{wanted} not found; set teams_browser in config.toml to its path")
         self._config.profile_dir.mkdir(parents=True, exist_ok=True)
         args = [
             str(executable),
