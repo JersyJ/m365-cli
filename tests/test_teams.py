@@ -1,16 +1,18 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent
 
+from m365_cli.core import paths
 from m365_cli.core.config import Settings
 from m365_cli.core.context import AppContext
-from m365_cli.core.errors import InvalidInputError
-from m365_cli.features.teams import rules
+from m365_cli.core.errors import InvalidInputError, M365Error, NotFoundError
+from m365_cli.features.teams import onedrive, render, rules
 from m365_cli.features.teams.api import teams_api
 from m365_cli.features.teams.models import Member
 from m365_cli.mcp_server import build_server
@@ -406,3 +408,268 @@ def test_briefing_skips_disabled(tmp_path: Any) -> None:
         assert "Teams" in text and "Unread mail" not in text and "meetings" not in text
     finally:
         ctx.close()
+
+
+UPLOADED = {
+    "id": "01SUTO454R5ZJ67U7I5VALAJA5B55ORC6C",
+    "name": "notes.MD",
+    "webUrl": "https://contoso-my.sharepoint.com/personal/me_contoso_com/Documents/Microsoft%20Teams%20Chat%20Files/notes.MD",
+    "parentReference": {"driveId": "b!drive"},
+    "sharepointIds": {
+        "listId": "list-1",
+        "listItemUniqueId": "ef53ee91-e8d3-40ed-b024-1d0f7ae88bc2",
+        "siteId": "site-1",
+        "siteUrl": "https://contoso-my.sharepoint.com/personal/me_contoso_com",
+        "webId": "web-1",
+    },
+}
+VIEW_LINK = {
+    "id": "65e33777-45a9-484c-b3a7-445cbaeba3d2",
+    "roles": ["read"],
+    "link": {
+        "scope": "users",
+        "type": "view",
+        "webUrl": "https://contoso-my.sharepoint.com/:t:/p/me/IQCR?email=x",
+    },
+}
+
+
+def test_file_card_matches_what_teams_web_sends() -> None:
+    card = rules.file_card(UPLOADED, VIEW_LINK)
+    assert card["@type"] == "http://schema.skype.com/File" and card["version"] == 2
+    assert card["id"] == card["itemid"] == "ef53ee91-e8d3-40ed-b024-1d0f7ae88bc2"
+    assert card["fileName"] == card["title"] == "notes.MD" and card["fileType"] == card["type"] == "md"
+    assert card["baseUrl"] == "https://contoso-my.sharepoint.com/personal/me_contoso_com/"
+    assert card["objectUrl"] == card["fileInfo"]["fileUrl"] == UPLOADED["webUrl"]
+    assert card["fileInfo"]["itemId"] == UPLOADED["id"]
+    assert card["fileInfo"]["shareUrl"] == VIEW_LINK["link"]["webUrl"]
+    assert card["fileInfo"]["shareId"] == VIEW_LINK["id"]
+    assert card["permissionScope"] == "SpecificPeople"
+    assert card["sharepointIds"]["driveId"] == "b!drive"
+    assert rules.file_entries({"files": json.dumps([card])})[0]["url"] == UPLOADED["webUrl"]
+    alone = rules.file_card(UPLOADED, None)
+    assert alone["permissionScope"] is None and alone["fileInfo"]["shareUrl"] == ""
+
+
+def test_message_payload_carries_files_only_when_given() -> None:
+    card = rules.file_card(UPLOADED, VIEW_LINK)
+    payload = rules.message_payload("", display_name="Alex", mentions=[], client_id="1", files=[card])
+    assert payload["content"] == ""
+    assert json.loads(payload["properties"]["files"])[0]["fileName"] == "notes.MD"
+    assert (
+        "files"
+        not in rules.message_payload("<p>x</p>", display_name="A", mentions=[], client_id="2")["properties"]
+    )
+
+
+def test_local_files_pin_content_and_refuse_changes(tmp_path) -> None:
+    path = tmp_path / "report.zip"
+    path.write_bytes(b"PK first")
+    (file,) = onedrive.local_files([str(path)])
+    assert (file.name, file.size) == ("report.zip", 8)
+    assert onedrive.read_unchanged(file) == b"PK first"
+    path.write_bytes(b"PK other")
+    with pytest.raises(InvalidInputError, match="changed after the draft"):
+        onedrive.read_unchanged(file)
+    with pytest.raises(InvalidInputError, match="not found"):
+        onedrive.local_files([str(tmp_path / "missing.txt")])
+    (tmp_path / "empty.txt").write_bytes(b"")
+    with pytest.raises(InvalidInputError, match="empty"):
+        onedrive.local_files([str(tmp_path / "empty.txt")])
+
+
+def test_recipients_skip_me_and_refuse_people_outside_the_organization() -> None:
+    me = Member(name="Me", mri="8:orgid:me", email="me@contoso.com")
+    jana = Member(name="Jana", mri="8:orgid:jana", email="jana@contoso.com")
+    is_me = lambda m: m.mri == me.mri  # noqa: E731
+    assert onedrive.recipients([me, jana], is_me) == [jana]
+    assert onedrive.recipients([me], is_me) == []
+    with pytest.raises(InvalidInputError, match="Guest"):
+        onedrive.recipients([me, Member(name="Guest", mri="8:live:guest")], is_me)
+    external = Member(name="Other Org", mri="8:orgid:other-tenant")
+    with pytest.raises(InvalidInputError, match="Other Org"):
+        onedrive.recipients([me, external], is_me)
+
+
+def test_save_new_never_overwrites_and_cleans_names(tmp_path) -> None:
+    first = paths.save_new(tmp_path, "a.pdf", b"1")
+    second = paths.save_new(tmp_path, "a.pdf", b"2")
+    odd = paths.save_new(tmp_path, "..\\x/y:z?.txt", b"3")
+    assert (first.name, second.name) == ("a.pdf", "a (1).pdf")
+    assert first.read_bytes() == b"1" and second.read_bytes() == b"2"
+    assert odd.parent == tmp_path and odd.name == "_x_y_z_.txt"
+
+
+def test_fake_draft_with_files_previews_access_and_sends(fake_ctx: AppContext, tmp_path) -> None:
+    api = teams_api(fake_ctx)
+    report = tmp_path / "report.zip"
+    report.write_bytes(b"PK")
+    draft = api.draft("", chat="Platform squad", attachments=[str(report)])
+    assert [f.name for f in draft.files] == ["report.zip"]
+    assert sorted(m.name for m in draft.shared_with) == ["Eva Horáková", "Jana Nováková", "Petr Svoboda"]
+    preview = render.draft(draft)
+    assert "report.zip (1 KB)" in preview and "View access for:" in preview and "(no text)" in preview
+    with pytest.raises(InvalidInputError, match="cannot be scheduled"):
+        api.send(draft.ref, send_at=datetime(2026, 11, 10, 9, 0))
+    assert "Sent to Platform squad" in api.send(draft.ref)
+    assert "report.zip" in [f.name for f in api.files("Platform squad")]
+
+
+def test_fake_files_refused_for_channels_and_changed_content(fake_ctx: AppContext, tmp_path) -> None:
+    api = teams_api(fake_ctx)
+    path = tmp_path / "a.txt"
+    path.write_text("one")
+    channel = next(c for c in api.chats(kind="channel").items)
+    with pytest.raises(InvalidInputError, match="channel"):
+        api.draft("x", chat=channel.ref, attachments=[str(path)])
+    draft = api.draft("see file", chat="Platform squad", attachments=[str(path)])
+    path.write_text("two")
+    with pytest.raises(InvalidInputError, match="changed after the draft"):
+        api.send(draft.ref)
+    with pytest.raises(InvalidInputError, match="empty"):
+        api.draft("   ", chat="Platform squad")
+
+
+def test_fake_save_files_any_type_without_overwriting(fake_ctx: AppContext, tmp_path) -> None:
+    api = teams_api(fake_ctx)
+    first = api.save_files("Platform squad", str(tmp_path), name="deploy-key")
+    again = api.save_files("Platform squad", str(tmp_path))
+    assert [p.rsplit("/", 1)[-1] for p in first.saved] == ["deploy-key.txt"]
+    assert [p.rsplit("/", 1)[-1] for p in again.saved] == ["deploy-key (1).txt"]
+    assert again.failed == []
+    assert (tmp_path / "deploy-key.txt").read_text().startswith("DEPLOY_ENV=prod")
+
+
+class _StubSession:
+    """Answers OneDrive/SharePoint calls from a script and records them."""
+
+    def __init__(self, chunks=(), invite=None, size=0, fail_delete=False, one_drive=True):
+        self.chunks = list(chunks)
+        self.invite = invite
+        self.size = size
+        self.fail_delete = fail_delete
+        self.one_drive = one_drive
+        self.calls = []
+
+    def status(self):
+        return {"oneDrive": "https://contoso-my.sharepoint.com"} if self.one_drive else {}
+
+    def download(self, service, path, *, auth, headers=None):
+        self.calls.append(("GET", service, path, headers))
+        return self.chunks.pop(0)
+
+    def request(self, service, path, **kwargs):
+        self.calls.append((kwargs.get("method", "GET"), service, path, kwargs.get("body")))
+        if path.endswith("/invite"):
+            return self.invite
+        if kwargs.get("method") == "DELETE" and self.fail_delete:
+            raise M365Error("delete refused")
+        if "$select=size,eTag" in path:
+            return {"size": self.size, "eTag": '"v1"'}
+        if "/me/drive" in path:
+            return {"webUrl": "https://contoso-my.sharepoint.com/personal/me_contoso_com/Documents"}
+        return None
+
+
+def _service_with(session):
+    from m365_cli.features.teams.service import TeamsService
+
+    svc = TeamsService.__new__(TeamsService)
+    svc._session = session
+    return svc
+
+
+def test_download_only_from_own_sharepoint_and_in_chunks(monkeypatch) -> None:
+    from m365_cli.features.teams import service as service_module
+
+    monkeypatch.setattr(service_module, "_DOWNLOAD_CHUNK", 4)
+    stub = _StubSession(chunks=[b"abcd", b"ef"], size=6)
+    svc = _service_with(stub)
+    base = "https://contoso.sharepoint.com/sites/team"
+    entry = {"name": "a.bin", "base": base, "url": base + "/Shared Documents/a.bin"}
+    assert svc._download_file(entry) == b"abcdef"
+    ranges = [c[3] for c in stub.calls if c[0] == "GET" and c[3] and "Range" in c[3]]
+    assert ranges == [{"Range": "bytes=0-3", "If-Match": '"v1"'}, {"Range": "bytes=4-5", "If-Match": '"v1"'}]
+    assert _service_with(_StubSession(size=0))._download_file(entry) == b""
+    whole = _StubSession(chunks=[b"abcdef"], size=6)
+    assert _service_with(whole)._download_file(entry) == b"abcdef"
+    short = _StubSession(chunks=[b"ab"], size=6)
+    with pytest.raises(M365Error, match="incomplete"):
+        _service_with(short)._download_file(entry)
+    evil = {"name": "x.pdf", "base": "https://evil.example.com/s", "url": "https://evil.example.com/s/x.pdf"}
+    with pytest.raises(InvalidInputError, match="not in your organization's SharePoint"):
+        svc._download_file(evil)
+    sneaky = {
+        "name": "x",
+        "base": "https://contoso.sharepoint.com",
+        "url": "https://contoso.sharepoint.com.evil.io/x",
+    }
+    with pytest.raises(InvalidInputError):
+        svc._download_file(sneaky)
+
+
+def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people() -> None:
+    wide = {
+        "value": [
+            {
+                "id": "perm-1",
+                "roles": ["write"],
+                "link": {"scope": "organization", "type": "edit", "webUrl": "https://x"},
+            }
+        ]
+    }
+    stub = _StubSession(invite=wide)
+    drive = onedrive.ChatFiles(stub)
+    jana = Member(name="Jana", mri="8:orgid:jana", email="jana@contoso.com")
+    with pytest.raises(M365Error, match="organization/edit"):
+        drive.share(UPLOADED | {"id": "item-1"}, [jana])
+    unique = UPLOADED["sharepointIds"]["listItemUniqueId"]
+    removed = f"/_api/v2.0/sites/root/items/{unique}/driveItem/permissions/perm-1"
+    assert (
+        "DELETE",
+        "https://contoso-my.sharepoint.com/personal/me_contoso_com",
+        removed,
+        None,
+    ) in stub.calls
+    stuck = _StubSession(invite=wide, fail_delete=True)
+    with pytest.raises(M365Error, match="Remove it in OneDrive under Manage access"):
+        onedrive.ChatFiles(stuck).share(UPLOADED, [jana])
+    invite = next(c for c in stub.calls if c[2].endswith("/invite"))
+    assert invite[3] == {"recipients": [{"objectId": "jana"}], "roles": ["read"]}
+    ok = _StubSession(invite={"value": [VIEW_LINK]})
+    assert onedrive.ChatFiles(ok).share(UPLOADED, [jana]) == VIEW_LINK
+    assert onedrive.ChatFiles(ok).share(UPLOADED, []) is None
+
+
+def test_draft_take_gives_a_draft_to_one_sender_only(tmp_path) -> None:
+    from m365_cli.features.teams.drafts import DraftFile
+    from m365_cli.features.teams.models import TeamsDraft
+
+    store = DraftFile(tmp_path / "drafts.json")
+    store.put(TeamsDraft(id="d1", chat_title="x", html="", text="", created=datetime.now()))
+    assert store.take("d1").id == "d1"
+    with pytest.raises(NotFoundError):
+        store.take("d1")
+
+
+def test_local_path_turns_windows_paths_into_wsl_paths() -> None:
+    if not Path("/mnt/c").is_dir():
+        pytest.skip("not running under WSL")
+    assert paths.local_path(r"C:\Users\x\a.txt") == "/mnt/c/Users/x/a.txt"
+    assert paths.local_path("C:/Users/x") == "/mnt/c/Users/x"
+
+
+def test_send_progress_keeps_the_draft_only_while_nothing_reached_onedrive() -> None:
+    from m365_cli.features.teams.models import AttachedFile, TeamsDraft
+    from m365_cli.features.teams.service import _FilesLanded, _Progress
+
+    file = AttachedFile(name="a.txt", path="/x/a.txt", size=1, sha256="0")
+    draft = TeamsDraft(id="d", chat_title="x", html="", text="", files=[file], created=datetime.now())
+    progress = _Progress()
+    with pytest.raises(M365Error, match="no OneDrive sign-in"):
+        _service_with(_StubSession(one_drive=False))._upload_files(draft, [b"x"], progress)
+    assert progress.files_landed is False
+    progress = _Progress()
+    with pytest.raises(_FilesLanded, match="may already be in your OneDrive"):
+        _service_with(_StubSession())._upload_files(draft, [b"x"], progress)
+    assert progress.files_landed is True

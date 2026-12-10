@@ -86,10 +86,22 @@ class MessagePage(BaseModel):
     older: str | None = None
 
 
+class AttachedFile(BaseModel):
+    """A local file to send with a draft, pinned by size and SHA-256: the send uploads what was previewed."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    path: str
+    size: int
+    sha256: str
+
+
 class TeamsDraft(BaseModel):
     """A message saved locally until it is sent; Teams itself never sees it before teams_send.
 
     For a first message to a person without a 1:1 chat, `chat_id` is empty and `to` holds the person.
+    `files` are uploaded to the sender's OneDrive on send and shared (view only) with `shared_with`.
     """
 
     ref: str = ""
@@ -105,6 +117,8 @@ class TeamsDraft(BaseModel):
     reply_to_mri: str = ""
     reply_to_name: str = ""
     mentions: list[Member] = Field(default_factory=list)
+    files: list[AttachedFile] = Field(default_factory=list)
+    shared_with: list[Member] = Field(default_factory=list)
     created: datetime
 
 
@@ -173,6 +187,15 @@ class SharedFile(BaseModel):
     file_type: str = ""
     who: str = ""
     time: datetime | None = None
+
+
+class SavedFiles(BaseModel):
+    """Result of saving shared files: the paths written and the files that could not be saved."""
+
+    model_config = ConfigDict(frozen=True)
+
+    saved: list[str] = Field(default_factory=list)
+    failed: list[str] = Field(default_factory=list)
 
 
 class FileText(BaseModel):

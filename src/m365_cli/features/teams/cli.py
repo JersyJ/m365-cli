@@ -82,10 +82,25 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
     @app.command()
     def files(
         chat: ChatArg,
-        name: Annotated[str | None, typer.Option("--name", help="Read this file's text.")] = None,
+        name: Annotated[
+            str | None, typer.Option("--name", help="Read this file's text (or save it).")
+        ] = None,
+        save: Annotated[
+            str | None,
+            typer.Option(
+                "--save",
+                help="Directory to save into: the --name file, or every file in the recent messages.",
+            ),
+        ] = None,
     ) -> None:
-        """List files shared in a chat, or read one with --name."""
+        """List files shared in a chat, read one with --name, or save files (any type) with --save."""
         service = api()
+        if save:
+            result = service.save_files(chat, save, name=name)
+            typer.echo(render.saved_files(result))
+            if result.failed:
+                raise typer.Exit(1)
+            return
         if name:
             typer.echo(render.file_text(service.file_text(chat, name)))
         else:
@@ -145,13 +160,19 @@ def _write_commands(app: typer.Typer, api: Callable[[], TeamsApi]) -> None:
             str | None, typer.Option("--reply-to", "-r", help="Message ref to reply to.")
         ] = None,
         body_format: Annotated[BodyFormat, typer.Option("--format", "-f")] = "markdown",
+        attach: Annotated[
+            list[str] | None,
+            typer.Option("--attach", "-a", help="File to send (repeatable); shared view-only with the chat."),
+        ] = None,
         at: At = None,
         yes: Yes = False,
         draft: KeepDraft = False,
     ) -> None:
-        """Write a message or reply (preview, then confirm)."""
+        """Write a message or reply, optionally with files (preview, then confirm)."""
         service = api()
-        saved = service.draft(read_body(body), chat=chat, to=to, reply_to=reply_to, body_format=body_format)
+        saved = service.draft(
+            read_body(body), chat=chat, to=to, reply_to=reply_to, body_format=body_format, attachments=attach
+        )
         confirm_send(
             render.draft(saved),
             lambda: service.send(saved.ref, send_at=parse_when(at) if at else None),

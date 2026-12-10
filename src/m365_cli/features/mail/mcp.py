@@ -333,7 +333,7 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
             str | None,
             Field(
                 description="Return the text of this attachment (1-based number or file name). Works for "
-                "PDF, DOCX, PPTX, XLSX and text files."
+                "PDF, DOCX, PPTX, XLSX and text files (.txt, .md, .csv, .json, ...)."
             ),
         ] = None,
         save_to: Annotated[

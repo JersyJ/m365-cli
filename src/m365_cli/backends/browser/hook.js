@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 11;
+  const VERSION = 13;
   if (window.__m365cli && window.__m365cli.version === VERSION) return;
 
   const bearers = new Map();
@@ -102,6 +102,18 @@
     return id ? people.get(id) || null : null;
   };
 
+  const oneDrive = () => {
+    const user = me();
+    if (!user) return null;
+    const account = user.oid + '.' + user.tid;
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith('msal.') || !key.includes(account) || !key.includes('|' + user.tid + '|')) continue;
+      const found = key.match(/https:\/\/[a-z0-9-]+-my\.sharepoint\.com/i);
+      if (found) return found[0].toLowerCase();
+    }
+    return null;
+  };
+
   const serviceMap = () => {
     const id = primaryId();
     if (!id) return {};
@@ -138,6 +150,7 @@
       bearers: own,
       accounts: skypes.size,
       chatService: baseOf('chatServiceAfd'),
+      oneDrive: oneDrive(),
       me: user,
       url: location.origin,
     };

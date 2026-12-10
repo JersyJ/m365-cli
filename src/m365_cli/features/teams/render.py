@@ -9,6 +9,7 @@ from m365_cli.features.teams.models import (
     FileText,
     MessagePage,
     Presence,
+    SavedFiles,
     SearchHit,
     SharedFile,
     TeamsDraft,
@@ -83,13 +84,28 @@ def draft(d: TeamsDraft) -> str:
         lines.append(f"Reply to: {one_line(d.reply_quote, 140)}")
     if d.mentions:
         lines.append("Mentions: " + ", ".join(m.name for m in d.mentions))
+    if d.files:
+        lines.append("Files (uploaded to your OneDrive on send):")
+        lines += [f"  {f.name} ({_size(f.size)})" for f in d.files]
+        who = ", ".join(m.name or m.mri for m in d.shared_with)
+        lines.append(f"View access for: {who}" if who else "View access for: nobody else (only you)")
     lines += [
         "---",
-        d.text.strip(),
+        d.text.strip() or "(no text)",
         "---",
         f'Send with teams_send(draft_ref="{d.ref}") after the user approves.',
     ]
     return "\n".join(lines)
+
+
+def saved_files(result: SavedFiles) -> str:
+    """Saved paths, then the files that could not be saved."""
+    lines = [f"Saved {p}" for p in result.saved] + [f"Not saved: {f}" for f in result.failed]
+    return "\n".join(lines) or "No files shared in this chat's recent messages."
+
+
+def _size(n: int) -> str:
+    return f"{n / 2**20:.1f} MB" if n >= 2**20 else f"{max(1, n // 1024)} KB"
 
 
 def presence(p: Presence) -> str:
