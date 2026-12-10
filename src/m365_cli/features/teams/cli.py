@@ -86,14 +86,17 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
             str | None, typer.Option("--name", help="Read this file's text (or save it).")
         ] = None,
         save: Annotated[
-            str | None, typer.Option("--save", help="Directory to save into: the --name file, or all files.")
+            str | None,
+            typer.Option(
+                "--save",
+                help="Directory to save into: the --name file, or every file in the recent messages.",
+            ),
         ] = None,
     ) -> None:
         """List files shared in a chat, read one with --name, or save files (any type) with --save."""
         service = api()
         if save:
-            saved = service.save_files(chat, save, name=name)
-            typer.echo("\n".join(f"Saved {p}" for p in saved) or "No files shared in this chat.")
+            typer.echo(render.saved_files(service.save_files(chat, save, name=name)))
             return
         if name:
             typer.echo(render.file_text(service.file_text(chat, name)))

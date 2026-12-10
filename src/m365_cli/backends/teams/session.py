@@ -148,7 +148,9 @@ class TeamsSession(PageSession):
             )
         return reply
 
-    def download(self, service: str, path: str, *, auth: tuple[Auth, ...]) -> bytes:
+    def download(
+        self, service: str, path: str, *, auth: tuple[Auth, ...], headers: dict[str, str] | None = None
+    ) -> bytes:
         """Download a binary file from a service (e.g. 'graph'); returns the raw bytes.
 
         Raises:
@@ -157,6 +159,8 @@ class TeamsSession(PageSession):
             TeamsApiError: Any other unexpected status.
         """
         payload = {"service": service, "path": path, "method": "GET", "auth": list(auth), "binary": True}
+        if headers:
+            payload["headers"] = headers
         renewed = False
         for _ in range(2):
             reply = self._call(payload)

@@ -7,6 +7,7 @@ from pathlib import Path, PureWindowsPath
 from m365_cli.core.errors import InvalidInputError
 
 _WSL_MOUNT = re.compile(r"^/mnt/([a-zA-Z])(?:/(.*))?$")
+_WINDOWS_DRIVE = re.compile(r"^([a-zA-Z]):[\\/](.*)$")
 
 
 def to_windows_path(path: str) -> str:
@@ -27,10 +28,22 @@ def to_windows_path(path: str) -> str:
 
 
 def local_path(path: str) -> str:
-    """A path this process can open: on Windows, WSL paths become Windows paths; elsewhere unchanged."""
+    r"""A path this process can open, made absolute.
+
+    On Windows, WSL paths become Windows paths; under WSL, Windows paths (C:\...) become /mnt/c/....
+
+    Raises:
+        InvalidInputError: A Windows path where no /mnt/<drive> exists (not WSL).
+    """
     if os.name == "nt":
         return to_windows_path(path)
-    return str(Path(path.strip().strip('"')).expanduser())
+    p = path.strip().strip('"')
+    if m := _WINDOWS_DRIVE.match(p):
+        mount = Path(f"/mnt/{m.group(1).lower()}")
+        if not mount.is_dir():
+            raise InvalidInputError(f"Windows path {p!r} cannot be used here; give a path on this machine.")
+        p = str(mount / m.group(2).replace("\\", "/"))
+    return str(Path(p).expanduser().resolve())
 
 
 def safe_file_name(name: str) -> str:

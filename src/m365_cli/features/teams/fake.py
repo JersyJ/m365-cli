@@ -23,6 +23,7 @@ from m365_cli.features.teams.models import (
     Mention,
     MessagePage,
     Presence,
+    SavedFiles,
     SearchHit,
     SharedFile,
     TeamsDraft,
@@ -118,14 +119,16 @@ class FakeTeamsService:
                 out.append(SharedFile(name=name, file_type=suffix, who=m.sender, time=m.time))
         return out[:limit]
 
-    def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> list[str]:
+    def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> SavedFiles:
         """See `TeamsApi.save_files`; a fake file holds its text, or the file name when it has none."""
         c = self._fake_chat(self._resolve(chat).id)
         names = list(dict.fromkeys(n for m in reversed(c.messages) for n in m.files))
         if name:
-            names = [rules.pick_one(names, name, "shared file", lambda n: n)]
+            exact = [n for n in names if n.casefold() == name.casefold()]
+            names = exact[:1] or [rules.pick_one(names, name, "shared file", lambda n: n)]
         directory = Path(local_path(save_to))
-        return [str(save_new(directory, n, (self._state.teams_files.get(n) or n).encode())) for n in names]
+        saved = [str(save_new(directory, n, (self._state.teams_files.get(n) or n).encode())) for n in names]
+        return SavedFiles(saved=saved)
 
     def file_text(self, chat: str, name: str) -> FileText:
         """See `TeamsApi.file_text`."""
@@ -248,7 +251,8 @@ class FakeTeamsService:
         if files:
             if target is not None and target.kind == "channel":
                 raise InvalidInputError("Sending files to a channel is not supported; use a chat.")
-            shared_with = recipients(members, self._me())
+            me = self._me()
+            shared_with = recipients(members, lambda m: m.mri == me.mri)
         draft = TeamsDraft(
             id=uuid.uuid4().hex,
             chat_id=target.id if target else "",

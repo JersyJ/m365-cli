@@ -189,6 +189,15 @@ class SharedFile(BaseModel):
     time: datetime | None = None
 
 
+class SavedFiles(BaseModel):
+    """Result of saving shared files: the paths written and the files that could not be saved."""
+
+    model_config = ConfigDict(frozen=True)
+
+    saved: list[str] = Field(default_factory=list)
+    failed: list[str] = Field(default_factory=list)
+
+
 class FileText(BaseModel):
     """Extracted text of a shared file."""
 

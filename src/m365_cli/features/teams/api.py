@@ -12,6 +12,7 @@ from m365_cli.features.teams.models import (
     FileText,
     MessagePage,
     Presence,
+    SavedFiles,
     SearchHit,
     SharedFile,
     TeamsDraft,
@@ -103,10 +104,11 @@ class TeamsApi(Protocol):
         """Files shared in a chat's recent messages (newest first)."""
         ...
 
-    def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> list[str]:
-        """Save a shared file (by name), or every file in the chat's recent messages, into `save_to`.
+    def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> SavedFiles:
+        """Save a shared file (the newest with that name), or every file in the recent messages.
 
-        Any file type; existing files are never overwritten. Returns the saved paths.
+        Saves into `save_to`; any file type; existing files are never overwritten. Only files in the
+        organization's SharePoint are downloaded. Saving all continues past a failure and reports it.
         """
         ...
 

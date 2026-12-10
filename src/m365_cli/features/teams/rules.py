@@ -468,7 +468,7 @@ def file_card(item: dict[str, Any], permission: dict[str, Any] | None) -> dict[s
     site = str(ids.get("siteUrl") or "").rstrip("/") + "/"
     name = str(item.get("name") or "")
     kind = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    url = str(item.get("webUrl") or "")
+    url = str(item.get("webDavUrl") or item.get("webUrl") or "")
     link = (permission or {}).get("link") or {}
     return {
         "@type": "http://schema.skype.com/File",

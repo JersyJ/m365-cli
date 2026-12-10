@@ -110,7 +110,7 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
         """
         return render.search(api().search(query, offset=offset, limit=limit))
 
-    @server.tool(title="Teams files", annotations=READ_ONLY, structured_output=False)
+    @server.tool(title="Teams files", annotations=LOCAL_WRITE, structured_output=False)
     @tool_errors
     def teams_file(
         chat: ChatArg,
@@ -122,7 +122,8 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
             str | None,
             Field(
                 description="Directory to save into (Windows or /mnt/c/...): the named file, or every file "
-                "in the chat's recent messages. Any file type; existing files are never overwritten."
+                "in the chat's recent (last 40) messages. Any file type; existing files are never "
+                "overwritten."
             ),
         ] = None,
     ) -> str:
@@ -133,8 +134,7 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
         """
         service = api()
         if save_to:
-            saved = service.save_files(chat, save_to, name=name)
-            return "\n".join(f"Saved {p}" for p in saved) or "No files shared in this chat."
+            return render.saved_files(service.save_files(chat, save_to, name=name))
         if name:
             return render.file_text(service.file_text(chat, name))
         return render.shared_files(service.files(chat))

@@ -58,6 +58,21 @@ class DraftFile:
             raise NotFoundError("Unknown Teams draft (already sent, or older than 7 days). Draft it again.")
         return draft
 
+    def take(self, draft_id: str) -> TeamsDraft:
+        """Remove a draft and return it, in one step, so two sends cannot both get it.
+
+        Raises:
+            NotFoundError: Unknown, already sent, or older than 7 days.
+        """
+        with self._lock:
+            drafts = self._load()
+            draft = drafts.pop(draft_id, None)
+            if draft is not None:
+                self._save(drafts)
+        if draft is None:
+            raise NotFoundError("Unknown Teams draft (already sent, or older than 7 days). Draft it again.")
+        return draft
+
     def remove(self, draft_id: str) -> None:
         """Delete a draft (after it was sent)."""
         with self._lock:

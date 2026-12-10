@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -58,17 +58,22 @@ def read_unchanged(file: AttachedFile) -> bytes:
     return data
 
 
-def recipients(members: Iterable[Member], me: Member) -> list[Member]:
-    """The chat members who get view access: everyone but me, all in my organization.
+def recipients(members: Iterable[Member], is_me: Callable[[Member], bool]) -> list[Member]:
+    """The chat members who get view access: everyone but me, each found in my organization's directory.
+
+    People from other organizations (external access) also have 8:orgid: IDs, but the directory lookup
+    does not find them, so they have no e-mail address here.
 
     Raises:
-        InvalidInputError: A member is a guest or federated user, whom an organization link cannot reach.
+        InvalidInputError: A member is not in my organization's directory.
     """
-    others = [m for m in members if m.mri != me.mri]
-    outside = [m.name or m.mri for m in others if not m.mri.startswith(_ORGID)]
+    others = [m for m in members if not is_me(m)]
+    outside = [m.name or m.mri for m in others if not m.mri.startswith(_ORGID) or not m.email]
     if outside:
         raise InvalidInputError(
-            "Files can only be shared with people in your organization; not with " + ", ".join(outside) + "."
+            "Files can only be shared with people in your organization's directory; not with "
+            + ", ".join(outside)
+            + "."
         )
     return others
 
@@ -108,7 +113,7 @@ class ChatFiles:
         if len(data) <= SIMPLE_UPLOAD:
             item = self._request(
                 site,
-                f"/_api/v2.0/drive/root:/{target}:/content?@name.conflictBehavior=rename&$select=*,sharepointIds",
+                f"/_api/v2.0/drive/root:/{target}:/content?@name.conflictBehavior=rename&$select=*,sharepointIds,webDavUrl",
                 method="PUT",
                 raw=data,
                 headers={"Content-Type": "application/octet-stream"},
@@ -120,12 +125,15 @@ class ChatFiles:
                 method="POST",
                 body={"item": {"@name.conflictBehavior": "rename"}},
             )
-            item = self._session.upload(str((upload or {}).get("uploadUrl") or ""), data)
+            upload_url = str((upload or {}).get("uploadUrl") or "")
+            if not upload_url:
+                raise BackendUnavailableError(f"OneDrive did not open an upload session for {name}.")
+            item = self._session.upload(upload_url, data)
         item = item or {}
-        if not item.get("sharepointIds"):
-            path = f"/_api/v2.0/drive/items/{item.get('id')}?$select=*,sharepointIds"
+        if not item.get("sharepointIds") or not item.get("webDavUrl"):
+            path = f"/_api/v2.0/drive/items/{item.get('id')}?$select=*,sharepointIds,webDavUrl"
             item = self._request(site, path) or {}
-        if not (item.get("sharepointIds") or {}).get("listItemUniqueId") or not item.get("webUrl"):
+        if not (item.get("sharepointIds") or {}).get("listItemUniqueId") or not item.get("webDavUrl"):
             raise BackendUnavailableError(f"OneDrive did not confirm the upload of {name}.")
         return item
 
@@ -147,7 +155,20 @@ class ChatFiles:
         links = [p for p in (reply or {}).get("value") or [] if (p.get("link") or {}).get("webUrl")]
         if not links:
             raise BackendUnavailableError(f"OneDrive did not return a sharing link for {item.get('name')}.")
-        return links[0]
+        link = links[0]
+        scope, kind = link["link"].get("scope"), link["link"].get("type")
+        if scope != "users" or kind != "view" or set(link.get("roles") or ["read"]) != {"read"}:
+            drive = (item.get("parentReference") or {}).get("driveId")
+            self._request(
+                self.site(),
+                f"/_api/v2.0/drives/{drive}/items/{item.get('id')}/permissions/{link.get('id')}",
+                method="DELETE",
+            )
+            raise BackendUnavailableError(
+                f"OneDrive made a {scope}/{kind} link for {item.get('name')} instead of a view link for the "
+                "chat members; it was removed and nothing was sent."
+            )
+        return link
 
     def _request(self, base: str, path: str, **kwargs: Any) -> Any:
         return self._session.request(base, path, auth=(SHAREPOINT_AUD,), **kwargs)

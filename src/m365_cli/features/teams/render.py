@@ -9,6 +9,7 @@ from m365_cli.features.teams.models import (
     FileText,
     MessagePage,
     Presence,
+    SavedFiles,
     SearchHit,
     SharedFile,
     TeamsDraft,
@@ -95,6 +96,12 @@ def draft(d: TeamsDraft) -> str:
         f'Send with teams_send(draft_ref="{d.ref}") after the user approves.',
     ]
     return "\n".join(lines)
+
+
+def saved_files(result: SavedFiles) -> str:
+    """Saved paths, then the files that could not be saved."""
+    lines = [f"Saved {p}" for p in result.saved] + [f"Not saved: {f}" for f in result.failed]
+    return "\n".join(lines) or "No files shared in this chat's recent messages."
 
 
 def _size(n: int) -> str:

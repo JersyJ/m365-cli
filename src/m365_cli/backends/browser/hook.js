@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 12;
+  const VERSION = 13;
   if (window.__m365cli && window.__m365cli.version === VERSION) return;
 
   const bearers = new Map();
@@ -107,8 +107,8 @@
     if (!user) return null;
     const account = user.oid + '.' + user.tid;
     for (const key of Object.keys(localStorage)) {
-      if (!key.startsWith('msal.') || !key.includes(account)) continue;
-      const found = (key + ' ' + (localStorage.getItem(key) || '')).match(/https:\/\/[a-z0-9-]+-my\.sharepoint\.com/i);
+      if (!key.startsWith('msal.') || !key.includes(account) || !key.includes('|' + user.tid + '|')) continue;
+      const found = key.match(/https:\/\/[a-z0-9-]+-my\.sharepoint\.com/i);
       if (found) return found[0].toLowerCase();
     }
     return null;

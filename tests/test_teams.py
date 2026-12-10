@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ from mcp_types import CallToolResult, TextContent
 from m365_cli.core import paths
 from m365_cli.core.config import Settings
 from m365_cli.core.context import AppContext
-from m365_cli.core.errors import InvalidInputError
+from m365_cli.core.errors import InvalidInputError, M365Error, NotFoundError
 from m365_cli.features.teams import onedrive, render, rules
 from m365_cli.features.teams.api import teams_api
 from m365_cli.features.teams.models import Member
@@ -478,12 +479,16 @@ def test_local_files_pin_content_and_refuse_changes(tmp_path) -> None:
 
 
 def test_recipients_skip_me_and_refuse_people_outside_the_organization() -> None:
-    me = Member(name="Me", mri="8:orgid:me")
-    jana = Member(name="Jana", mri="8:orgid:jana")
-    assert onedrive.recipients([me, jana], me) == [jana]
-    assert onedrive.recipients([me], me) == []
+    me = Member(name="Me", mri="8:orgid:me", email="me@contoso.com")
+    jana = Member(name="Jana", mri="8:orgid:jana", email="jana@contoso.com")
+    is_me = lambda m: m.mri == me.mri  # noqa: E731
+    assert onedrive.recipients([me, jana], is_me) == [jana]
+    assert onedrive.recipients([me], is_me) == []
     with pytest.raises(InvalidInputError, match="Guest"):
-        onedrive.recipients([me, Member(name="Guest", mri="8:live:guest")], me)
+        onedrive.recipients([me, Member(name="Guest", mri="8:live:guest")], is_me)
+    external = Member(name="Other Org", mri="8:orgid:other-tenant")
+    with pytest.raises(InvalidInputError, match="Other Org"):
+        onedrive.recipients([me, external], is_me)
 
 
 def test_save_new_never_overwrites_and_cleans_names(tmp_path) -> None:
@@ -529,6 +534,108 @@ def test_fake_save_files_any_type_without_overwriting(fake_ctx: AppContext, tmp_
     api = teams_api(fake_ctx)
     first = api.save_files("Platform squad", str(tmp_path), name="deploy-key")
     again = api.save_files("Platform squad", str(tmp_path))
-    assert [p.rsplit("/", 1)[-1] for p in first] == ["deploy-key.txt"]
-    assert [p.rsplit("/", 1)[-1] for p in again] == ["deploy-key (1).txt"]
+    assert [p.rsplit("/", 1)[-1] for p in first.saved] == ["deploy-key.txt"]
+    assert [p.rsplit("/", 1)[-1] for p in again.saved] == ["deploy-key (1).txt"]
+    assert again.failed == []
     assert (tmp_path / "deploy-key.txt").read_text().startswith("DEPLOY_ENV=prod")
+
+
+class _StubSession:
+    """Answers OneDrive/SharePoint calls from a script and records them."""
+
+    def __init__(self, chunks=(), invite=None):
+        self.chunks = list(chunks)
+        self.invite = invite
+        self.calls = []
+
+    def status(self):
+        return {"oneDrive": "https://contoso-my.sharepoint.com"}
+
+    def download(self, service, path, *, auth, headers=None):
+        self.calls.append(("GET", service, path, headers))
+        return self.chunks.pop(0)
+
+    def request(self, service, path, **kwargs):
+        self.calls.append((kwargs.get("method", "GET"), service, path, kwargs.get("body")))
+        if path.endswith("/invite"):
+            return self.invite
+        if "/me/drive" in path:
+            return {"webUrl": "https://contoso-my.sharepoint.com/personal/me_contoso_com/Documents"}
+        return None
+
+
+def _service_with(session):
+    from m365_cli.features.teams.service import TeamsService
+
+    svc = TeamsService.__new__(TeamsService)
+    svc._session = session
+    return svc
+
+
+def test_download_only_from_own_sharepoint_and_in_chunks(monkeypatch) -> None:
+    from m365_cli.features.teams import service as service_module
+
+    monkeypatch.setattr(service_module, "_DOWNLOAD_CHUNK", 4)
+    stub = _StubSession(chunks=[b"abcd", b"ef"])
+    svc = _service_with(stub)
+    base = "https://contoso.sharepoint.com/sites/team"
+    entry = {"name": "a.bin", "base": base, "url": base + "/Shared Documents/a.bin"}
+    assert svc._download_file(entry) == b"abcdef"
+    assert [c[3]["Range"] for c in stub.calls] == ["bytes=0-3", "bytes=4-7"]
+    evil = {"name": "x.pdf", "base": "https://evil.example.com/s", "url": "https://evil.example.com/s/x.pdf"}
+    with pytest.raises(InvalidInputError, match="not in your organization's SharePoint"):
+        svc._download_file(evil)
+    sneaky = {
+        "name": "x",
+        "base": "https://contoso.sharepoint.com",
+        "url": "https://contoso.sharepoint.com.evil.io/x",
+    }
+    with pytest.raises(InvalidInputError):
+        svc._download_file(sneaky)
+    assert len(stub.calls) == 2
+
+
+def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people() -> None:
+    wide = {
+        "value": [
+            {
+                "id": "perm-1",
+                "roles": ["write"],
+                "link": {"scope": "organization", "type": "edit", "webUrl": "https://x"},
+            }
+        ]
+    }
+    stub = _StubSession(invite=wide)
+    drive = onedrive.ChatFiles(stub)
+    jana = Member(name="Jana", mri="8:orgid:jana", email="jana@contoso.com")
+    with pytest.raises(M365Error, match="organization/edit"):
+        drive.share(UPLOADED | {"id": "item-1"}, [jana])
+    assert (
+        "DELETE",
+        "https://contoso-my.sharepoint.com/personal/me_contoso_com",
+        "/_api/v2.0/drives/b!drive/items/item-1/permissions/perm-1",
+        None,
+    ) in stub.calls
+    invite = next(c for c in stub.calls if c[2].endswith("/invite"))
+    assert invite[3] == {"recipients": [{"objectId": "jana"}], "roles": ["read"]}
+    ok = _StubSession(invite={"value": [VIEW_LINK]})
+    assert onedrive.ChatFiles(ok).share(UPLOADED, [jana]) == VIEW_LINK
+    assert onedrive.ChatFiles(ok).share(UPLOADED, []) is None
+
+
+def test_draft_take_gives_a_draft_to_one_sender_only(tmp_path) -> None:
+    from m365_cli.features.teams.drafts import DraftFile
+    from m365_cli.features.teams.models import TeamsDraft
+
+    store = DraftFile(tmp_path / "drafts.json")
+    store.put(TeamsDraft(id="d1", chat_title="x", html="", text="", created=datetime.now()))
+    assert store.take("d1").id == "d1"
+    with pytest.raises(NotFoundError):
+        store.take("d1")
+
+
+def test_local_path_turns_windows_paths_into_wsl_paths() -> None:
+    if not Path("/mnt/c").is_dir():
+        pytest.skip("not running under WSL")
+    assert paths.local_path(r"C:\Users\x\a.txt") == "/mnt/c/Users/x/a.txt"
+    assert paths.local_path("C:/Users/x") == "/mnt/c/Users/x"
