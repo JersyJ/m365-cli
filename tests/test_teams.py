@@ -77,6 +77,26 @@ def test_unread_and_one_on_one_partner() -> None:
     assert rules.chat_kind({"id": one, "threadProperties": {}}) == "chat"
 
 
+def test_meeting_chat_mute_follows_rsvp_unless_alerts_set() -> None:
+    def meeting(rsvp: str | None, *, creator: bool = False, **props: str) -> dict[str, Any]:
+        info = {"meetingInfo": json.dumps({"rsvpStatus": rsvp})} if rsvp is not None else {}
+        thread = {"productThreadType": "Meeting", "threadType": "meeting", "isCreator": creator}
+        return conv(id="19:meeting_abc@thread.v2", threadProperties=thread, properties=info | props)
+
+    assert rules.is_muted(meeting("None"))
+    assert rules.is_muted(meeting("Declined"))
+    assert rules.is_muted(meeting(None))
+    assert not rules.is_muted(meeting("Accepted"))
+    assert not rules.is_muted(meeting("Tentative"))
+    assert not rules.is_muted(meeting("Follow"))
+    assert not rules.is_muted(meeting("None", creator=True))
+    assert not rules.is_muted(meeting("None", alerts="true"))
+    assert rules.is_muted(meeting("Accepted", alerts="false"))
+    broken = meeting(None, meetingInfo="{not json")
+    assert rules.is_muted(broken)
+    assert not rules.is_muted(conv(properties={"meetingInfo": json.dumps({"rsvpStatus": "None"})}))
+
+
 def test_reactions_accept_string_and_list_and_skip_follow() -> None:
     as_list = [{"key": "like", "users": [{"mri": OTHER}]}, {"key": "follow", "users": [{"mri": ME}]}]
     assert rules.reactions_of({"emotions": as_list}) == {"like": 1}
