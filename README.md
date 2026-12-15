@@ -62,7 +62,7 @@ A reply to a mail in another mailbox goes out from that mailbox.
 |---|---|---|
 | `teams_find` | `m365 teams list` | Lists chats, group chats, meeting chats and channels, newest activity first, with unread and muted marks. Filters: name, kind, unread. |
 | `teams_read` | `m365 teams read` | Shows the newest messages of a chat: sender, time, text, quoted message, reactions, files. Pages with `older`. |
-| `teams_digest` | `m365 teams digest` | What needs you: @mentions and replies to you, plus unread chats and channels (chats you muted in Teams are marked). Use it for "what is new". |
+| `teams_digest` | `m365 teams digest` | What needs you: @mentions and replies to you, plus unread chats and channels (chats you muted in Teams are marked). Each mention line ends with the `[c:…]` ref of its chat. Use it for "what is new". |
 | `teams_search` | `m365 teams search` | Full-text search across your Teams chats and channels. Each hit links to its conversation. |
 | `teams_file` | `m365 teams files` | Lists files shared in a chat, reads the text of one (PDF, DOCX, PPTX, XLSX, and text files such as .txt, .md, .csv, .json), or saves files of any type with `save_to` (`--save DIR`; one file with `name`, else every file in the recent 40 messages). Existing files are never overwritten; only files in your organization's SharePoint are downloaded. |
 | `teams_image` | `m365 teams image` | Returns an image from a message (a screenshot or picture; `teams_read` lists its `i:` ref), so the agent can look at it. The CLI saves it to a file. |
