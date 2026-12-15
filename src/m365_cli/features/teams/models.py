@@ -143,11 +143,16 @@ class Presence(BaseModel):
 
 
 class Mention(BaseModel):
-    """An @mention, reply or reaction directed at you, from the Teams activity feed."""
+    """An @mention, reply or reaction directed at you, from the Teams activity feed.
+
+    Attributes:
+        chat_ref: The `c:` ref of the chat or channel the message is in, for replying or reading it.
+    """
 
     model_config = ConfigDict(frozen=True)
 
     ref: str
+    chat_ref: str = ""
     who: str
     where: str
     kind: str

@@ -710,6 +710,11 @@ def _activity_label(activity_type: str) -> str:
     return _camel(activity_type) if activity_type else "activity"
 
 
+def conversation_id(thread: str) -> str:
+    """The conversation id of a thread id, without a `;messageid=…` suffix that a channel reply has."""
+    return thread.split(";", 1)[0]
+
+
 def parse_activity(message: dict[str, Any]) -> dict[str, Any] | None:
     """Fields of one activity-feed message (`properties.activity`), or None when it cannot be read.
 

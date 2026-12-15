@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,10 @@ from m365_cli.core import paths
 from m365_cli.core.config import Settings
 from m365_cli.core.context import AppContext
 from m365_cli.core.errors import InvalidInputError, M365Error, NotFoundError
+from m365_cli.core.refs import RefStore
 from m365_cli.features.teams import onedrive, render, rules
 from m365_cli.features.teams.api import teams_api
-from m365_cli.features.teams.models import Member
+from m365_cli.features.teams.models import Digest, Member, Mention
 from m365_cli.mcp_server import build_server
 
 NOW_MS = 1_789_000_000_000
@@ -328,6 +330,70 @@ def test_fake_digest_mentions_and_unread(fake_ctx: AppContext) -> None:
     assert ref.startswith("p:")
     preview = call(fake_ctx, "teams_draft", reply_to=ref, body="On it.")
     assert "NOT SENT" in preview
+
+
+OLD_MENTION_LINE = re.compile(r"^\[(p:[A-Z0-9]+)\] (.+?) (mentioned you|replied|reacted) in (.+?): (.*)$")
+MENTION_LINE = re.compile(
+    r"^\[(p:[A-Z0-9]+)\] (.+?) (mentioned you|replied|reacted) in (.+?): (.*?)(?: \[(c:[A-Z0-9]+)\])?$"
+)
+
+
+def test_digest_mention_line_ends_with_its_chat_ref(fake_ctx: AppContext) -> None:
+    out = call(fake_ctx, "teams_digest")
+    line = next(x for x in out.splitlines() if "mentioned you" in x)
+    old = OLD_MENTION_LINE.match(line)
+    assert old is not None and old.group(4) == "Platform squad"
+    new = MENTION_LINE.match(line)
+    assert new is not None and new.group(1) == old.group(1)
+    chat_ref = new.group(6)
+    assert chat_ref.startswith("c:") and line.endswith(f" [{chat_ref}]")
+    assert not new.group(5).endswith("]")
+    assert call(fake_ctx, "teams_read", chat=chat_ref).startswith(f"group {chat_ref} Platform squad:")
+    preview = call(fake_ctx, "teams_draft", chat=chat_ref, reply_to=new.group(1), body="On it.")
+    assert "NOT SENT" in preview
+
+
+def test_render_mention_keeps_read_mark_before_the_colon() -> None:
+    mention = Mention(ref="p:AAAAAAA", chat_ref="c:BBBBBBB", who="Test User", where="Ops", kind="replied")
+    read = mention.model_copy(update={"unread": False})
+    lines = render.digest(Digest(mentions=[mention, read], unread=[])).splitlines()
+    unread_line = next(x for x in lines if x.startswith("[p:") and "(read)" not in x)
+    read_line = next(x for x in lines if "(read)" in x)
+    assert unread_line.endswith(":  [c:BBBBBBB]")
+    for line in (unread_line, read_line):
+        old, new = OLD_MENTION_LINE.match(line), MENTION_LINE.match(line)
+        assert old is not None and new is not None
+        assert new.group(5) == "" and new.group(6) == "c:BBBBBBB"
+    old_read = OLD_MENTION_LINE.match(read_line)
+    assert old_read is not None and old_read.group(4) == "Ops (read)"
+    plain = render.digest(Digest(mentions=[mention.model_copy(update={"chat_ref": ""})], unread=[]))
+    assert "[c:" not in plain
+
+
+def test_service_digest_gives_the_chat_ref_of_a_channel_reply(tmp_path: Path, monkeypatch) -> None:
+    channel = "19:abc@thread.tacv2"
+    activity = {
+        "activityType": "reply",
+        "sourceThreadId": f"{channel};messageid=1790000000000",
+        "sourceMessageId": "1790000000001",
+        "sourceUserImDisplayName": "Test User",
+        "sourceThreadTopic": "General",
+        "messagePreview": "see above",
+        "activityTimestamp": 1790000000001,
+    }
+    feed = {"messages": [{"properties": {"isread": "false", "activity": json.dumps(activity)}}]}
+
+    class FeedSession:
+        def request(self, service, path, **kwargs):
+            return feed
+
+    svc = _service_with(FeedSession())
+    svc._refs = RefStore(tmp_path / "refs.sqlite3")
+    monkeypatch.setattr(svc, "_all_chats", list)
+    digest = svc.digest()
+    assert [m.chat_ref for m in digest.mentions] == [RefStore.make_ref("c", channel)]
+    assert svc._refs.get(digest.mentions[0].chat_ref, kinds="c").item_id == channel
+    assert rules.conversation_id(channel) == channel
 
 
 def test_parse_activity() -> None:

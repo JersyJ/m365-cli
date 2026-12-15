@@ -346,7 +346,7 @@ class TeamsService:
         reply_id = reply_mri = reply_name = reply_quote = ""
         if reply_to:
             ref = self._refs.get(reply_to, kinds="p")
-            conv_id = ref.container_id.split(";", 1)[0]
+            conv_id = rules.conversation_id(ref.container_id)
             target = self._resolve(conv_id)
             original = (
                 self._session.request(
@@ -596,9 +596,11 @@ class TeamsService:
             if item is None or (unread_only and not item["unread"]):
                 continue
             ref = self._refs.put(BackendId("p", item["message_id"], item["thread"]))
+            chat_ref = self._refs.put(BackendId("c", rules.conversation_id(item["thread"])))
             mentions.append(
                 Mention(
                     ref=ref,
+                    chat_ref=chat_ref,
                     who=one_line(item["who"], 50),
                     where=one_line(item["where"], 50),
                     kind=item["kind"],

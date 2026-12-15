@@ -138,7 +138,8 @@ def digest(d: Digest) -> str:
         body.append(f"Mentions & replies to you ({len(d.mentions)}):")
         for m in d.mentions:
             mark = "" if m.unread else " (read)"
-            body.append(f"[{m.ref}] {fmt(m.time)} {m.who} {m.kind} in {m.where}{mark}: {m.preview}")
+            chat = f" [{m.chat_ref}]" if m.chat_ref else ""
+            body.append(f"[{m.ref}] {fmt(m.time)} {m.who} {m.kind} in {m.where}{mark}: {m.preview}{chat}")
     if d.unread:
         body.append(f"Unread conversations ({len(d.unread)}):")
         for c in d.unread:

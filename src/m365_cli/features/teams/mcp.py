@@ -59,7 +59,8 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
     ) -> str:
         """What needs you on Teams: @mentions and replies to you, plus unread chats and channels.
 
-        Use it for 'what is new on Teams'. Each mention has a ref for teams_read or teams_draft(reply_to=…).
+        Use it for 'what is new on Teams'. Each mention starts with its message ref, for
+        teams_draft(reply_to=…), and ends with the [c:…] ref of its chat, for teams_read.
         """
         return render.digest(api().digest(unread_only=unread_only, limit=limit))
 

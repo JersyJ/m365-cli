@@ -390,6 +390,7 @@ class FakeTeamsService:
                 mentions.append(
                     Mention(
                         ref=self._refs.put(BackendId("p", m.id, c.id)),
+                        chat_ref=self._refs.put(BackendId("c", c.id)),
                         who=m.sender,
                         where=c.title,
                         kind="mentioned you",
