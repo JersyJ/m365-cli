@@ -124,9 +124,38 @@ def is_mine(message: dict[str, Any], me: Member) -> bool:
     return bool(name) and name.casefold() == me.name.casefold()
 
 
+_RSVP_NOTIFIES = {"Accepted", "Tentative", "Follow"}
+
+
 def is_muted(conversation: dict[str, Any]) -> bool:
-    """True when you muted the conversation in Teams (its `alerts` property is 'false')."""
-    return str((conversation.get("properties") or {}).get("alerts", "")).lower() == "false"
+    """True when Teams treats the conversation as muted.
+
+    An explicit `properties.alerts` ('false' muted, 'true' not muted) always wins. Without it, a meeting
+    chat follows your answer to the invitation (`properties.meetingInfo.rsvpStatus`), as the newest
+    rule of the Teams client does with default settings: chats of meetings you accepted, answered
+    tentatively or follow notify you; chats of meetings you declined or did not answer are muted.
+    Meetings you organized (`threadProperties.isCreator`) are not muted. Your meeting chat
+    notification settings in Teams are not read.
+    """
+    props = conversation.get("properties") or {}
+    alerts = str(props.get("alerts", "")).strip().lower()
+    if alerts in ("true", "false"):
+        return alerts == "false"
+    if chat_kind(conversation) != "meeting":
+        return False
+    if _truthy((conversation.get("threadProperties") or {}).get("isCreator")):
+        return False
+    return _rsvp_status(props) not in _RSVP_NOTIFIES
+
+
+def _rsvp_status(props: dict[str, Any]) -> str:
+    """Your answer to the meeting invitation, from the `meetingInfo` JSON string ('' when unknown)."""
+    raw = props.get("meetingInfo")
+    try:
+        info = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return ""
+    return str(info.get("rsvpStatus") or "") if isinstance(info, dict) else ""
 
 
 def is_unread(conversation: dict[str, Any], me: Member) -> bool:
