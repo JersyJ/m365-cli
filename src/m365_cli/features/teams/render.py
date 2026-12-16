@@ -17,6 +17,8 @@ from m365_cli.features.teams.models import (
 )
 
 _MESSAGE_LIMIT = 2000
+_EXTRA_LIMIT = 200
+"""Characters kept of one reaction key, file name or image ref; each is printed on one line."""
 _SENDER_ID = " id={}"
 _UNKNOWN_SENDER_ID = "-"
 
@@ -61,14 +63,23 @@ def message(m: TeamsMessage, *, full: bool) -> str:
     parts.append("  " + text.replace("\n", "\n  ") + (" […]" if cut else "") if text else "  (no text)")
     extras = []
     if m.reactions:
-        extras.append("reactions: " + ", ".join(f"{k} {n}" for k, n in m.reactions.items()))
+        extras.append("reactions: " + ", ".join(f"{_extra(k)} {n}" for k, n in m.reactions.items()))
     if m.files:
-        extras.append("files: " + ", ".join(m.files))
+        extras.append("files: " + ", ".join(_extra(f) for f in m.files))
     if m.images:
-        extras.append("images (view with teams_image): " + ", ".join(m.images))
+        extras.append("images (view with teams_image): " + ", ".join(_extra(i) for i in m.images))
     if extras:
         parts.append("  [" + "; ".join(extras) + "]")
     return "\n".join(parts)
+
+
+def _extra(name: str) -> str:
+    """A reaction key, file name or image ref on one line.
+
+    Other people set reaction keys and file names. A line break in one would start a line that reads like
+    the message's own text.
+    """
+    return one_line(name, _EXTRA_LIMIT)
 
 
 def messages(page: MessagePage, *, full: bool = False) -> str:
