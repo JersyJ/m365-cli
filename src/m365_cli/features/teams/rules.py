@@ -17,6 +17,7 @@ from m365_cli.core.text import one_line, sanitize
 from m365_cli.core.timeutil import now
 from m365_cli.features.teams.models import ChatKind, Member
 
+ORGID_PREFIX = "8:orgid:"
 KIND_BY_PRODUCT: dict[str, ChatKind] = {
     "OneToOneChat": "chat",
     "Chat": "group",
@@ -57,6 +58,19 @@ def parse_time(value: object) -> datetime | None:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     return moment.astimezone().replace(tzinfo=None)
+
+
+def user_mri(oid: str) -> str:
+    """The user ID ('8:orgid:<guid>') of an account object ID."""
+    return f"{ORGID_PREFIX}{oid}"
+
+
+def with_own_mri(state: dict[str, Any]) -> dict[str, Any]:
+    """The browser status with your user ID added to its 'me' account, when Teams has loaded it."""
+    me = state.get("me")
+    if not isinstance(me, dict) or not me.get("oid"):
+        return state
+    return {**state, "me": {**me, "mri": user_mri(str(me["oid"]))}}
 
 
 def mri_of(value: str) -> str:

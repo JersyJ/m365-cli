@@ -82,6 +82,7 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
         """Read the newest messages of a chat, oldest first, with message refs for teams_draft(reply_to=…).
 
         Shows sender, time, text, the quoted message of a reply, reactions and file names.
+        detailed also ends each header line with the sender's user ID (" id=8:orgid:…").
         """
         page = api().read(chat, limit=limit, since=parse_since(since) if since else None, older=older)
         return render.messages(page, full=response_format == "detailed")

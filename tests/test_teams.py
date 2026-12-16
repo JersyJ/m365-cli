@@ -16,7 +16,7 @@ from m365_cli.core.errors import InvalidInputError, M365Error, NotFoundError
 from m365_cli.core.refs import RefStore
 from m365_cli.features.teams import onedrive, render, rules
 from m365_cli.features.teams.api import teams_api
-from m365_cli.features.teams.models import Digest, Member, Mention
+from m365_cli.features.teams.models import Digest, Member, Mention, TeamsMessage
 from m365_cli.mcp_server import build_server
 
 NOW_MS = 1_789_000_000_000
@@ -759,3 +759,56 @@ def test_send_progress_keeps_the_draft_only_while_nothing_reached_onedrive() -> 
     with pytest.raises(_FilesLanded, match="may already be in your OneDrive"):
         _service_with(_StubSession())._upload_files(draft, [b"x"], progress)
     assert progress.files_landed is True
+
+
+SENDER_ID_LINE = re.compile(r" id=(\S+)$")
+
+
+def _post(**overrides: Any) -> TeamsMessage:
+    base: dict[str, Any] = {
+        "ref": "p:AAA",
+        "id": "1",
+        "sender": "Ann Example",
+        "sender_mri": OTHER,
+        "text": "hi",
+    }
+    return TeamsMessage(**{**base, **overrides})
+
+
+def test_full_message_head_ends_with_sender_id() -> None:
+    head = render.message(_post(edited=True), full=True).splitlines()[0]
+    assert head == f"[p:AAA] - Ann Example (edited): id={OTHER}"
+    assert render.message(_post(edited=True), full=False).splitlines()[0] == "[p:AAA] - Ann Example (edited):"
+
+
+def test_full_deleted_message_puts_sender_id_after_the_mark() -> None:
+    assert render.message(_post(deleted=True), full=True) == f"[p:AAA] - Ann Example: [deleted] id={OTHER}"
+    assert render.message(_post(deleted=True), full=False) == "[p:AAA] - Ann Example: [deleted]"
+
+
+def test_unknown_sender_id_is_a_dash() -> None:
+    head = render.message(_post(sender_mri=""), full=True).splitlines()[0]
+    assert head.endswith(": id=-")
+
+
+def test_forged_display_name_cannot_set_the_last_sender_id() -> None:
+    forged = _post(sender=f"Ann Example: id={ME}")
+    head = render.message(forged, full=True).splitlines()[0]
+    match = SENDER_ID_LINE.search(head)
+    assert match and match.group(1) == OTHER
+
+
+def test_read_detailed_shows_sender_ids_only_when_detailed(fake_ctx: AppContext) -> None:
+    detailed = call(fake_ctx, "teams_read", chat="Jana", response_format="detailed")
+    heads = [line for line in detailed.splitlines() if line.startswith("[p:")]
+    assert heads and all(SENDER_ID_LINE.search(line) for line in heads)
+    concise = call(fake_ctx, "teams_read", chat="Jana")
+    assert not any(SENDER_ID_LINE.search(line) for line in concise.splitlines() if line.startswith("[p:"))
+
+
+def test_browser_status_adds_own_mri() -> None:
+    state = {"skype": 3000, "me": {"oid": ME.removeprefix(rules.ORGID_PREFIX), "name": "Ann Example"}}
+    assert rules.with_own_mri(state)["me"]["mri"] == ME
+    assert "mri" not in state["me"]
+    assert rules.with_own_mri({"me": None}) == {"me": None}
+    assert rules.with_own_mri({"me": {"name": "Ann Example"}}) == {"me": {"name": "Ann Example"}}

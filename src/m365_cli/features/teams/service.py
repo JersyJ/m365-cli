@@ -101,7 +101,7 @@ class TeamsService:
         if not me.get("oid"):
             raise BackendUnavailableError("Teams has not loaded your account yet. Retry in a few seconds.")
         return Member(
-            name=str(me.get("name") or ""), mri=f"8:orgid:{me['oid']}", email=str(me.get("upn") or "")
+            name=str(me.get("name") or ""), mri=rules.user_mri(str(me["oid"])), email=str(me.get("upn") or "")
         )
 
     @cached_property
