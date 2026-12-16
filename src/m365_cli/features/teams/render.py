@@ -17,6 +17,8 @@ from m365_cli.features.teams.models import (
 )
 
 _MESSAGE_LIMIT = 2000
+_SENDER_ID = " id={}"
+_UNKNOWN_SENDER_ID = "-"
 
 
 def chats(page: Page[Chat]) -> str:
@@ -35,11 +37,20 @@ def chats(page: Page[Chat]) -> str:
 
 
 def message(m: TeamsMessage, *, full: bool) -> str:
-    """One message: header line, quote, text, reactions and files."""
+    """One message: header line, quote, text, reactions and files.
+
+    With `full`, the header line ends with the sender's user ID (" id=8:orgid:<guid>", or " id=-" when
+    unknown). Teams sets that ID, while the sending client sets the display name, so the last token of
+    the line is the reliable way to tell who wrote a message.
+    """
     flags = " (edited)" if m.edited else ""
     head = f"[{m.ref}] {fmt(m.time)} {m.sender}{flags}:"
     if m.deleted:
-        return f"{head} [deleted]"
+        head += " [deleted]"
+    if full:
+        head += _SENDER_ID.format("".join(m.sender_mri.split()) or _UNKNOWN_SENDER_ID)
+    if m.deleted:
+        return head
     text = m.text
     cut = False
     if not full:

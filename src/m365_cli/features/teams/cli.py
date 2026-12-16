@@ -11,7 +11,7 @@ from m365_cli.core.cli_support import confirm_send, read_body
 from m365_cli.core.feature import ContextProvider
 from m365_cli.core.markup import BodyFormat
 from m365_cli.core.timeutil import parse_since, parse_when
-from m365_cli.features.teams import render
+from m365_cli.features.teams import render, rules
 from m365_cli.features.teams.api import TeamsApi, teams_api
 from m365_cli.features.teams.models import ChatKind
 
@@ -137,7 +137,10 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
             ),
         ] = False,
     ) -> None:
-        """Start the Teams browser if needed and show its sign-in state (no token values)."""
+        """Start the Teams browser if needed and show its sign-in state (no token values).
+
+        The "me" account includes your Teams user ID ("mri"), the ID that `teams read --full` prints.
+        """
         if install_sso and get_ctx().settings.teams_browser == "edge":
             typer.echo("Edge has Microsoft single sign-on built in; no extension is needed.")
             return
@@ -148,7 +151,8 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
                 "Click 'Add to Chrome', then sign in to Teams."
             )
             return
-        typer.echo(json.dumps(get_ctx().teams.status(), indent=1, ensure_ascii=False))
+        state = rules.with_own_mri(get_ctx().teams.status())
+        typer.echo(json.dumps(state, indent=1, ensure_ascii=False))
 
 
 def _write_commands(app: typer.Typer, api: Callable[[], TeamsApi]) -> None:

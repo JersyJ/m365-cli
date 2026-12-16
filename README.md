@@ -61,7 +61,7 @@ A reply to a mail in another mailbox goes out from that mailbox.
 | MCP tool | CLI | What it does |
 |---|---|---|
 | `teams_find` | `m365 teams list` | Lists chats, group chats, meeting chats and channels, newest activity first, with unread and muted marks. Filters: name, kind, unread. |
-| `teams_read` | `m365 teams read` | Shows the newest messages of a chat: sender, time, text, quoted message, reactions, files. Pages with `older`. |
+| `teams_read` | `m365 teams read` | Shows the newest messages of a chat: sender, time, text, quoted message, reactions, files. Pages with `older`. With `--full` (`detailed`), each header line ends with the sender's user ID, ` id=8:orgid:<guid>`; `m365 teams browser` shows your own as `me.mri`. |
 | `teams_digest` | `m365 teams digest` | What needs you: @mentions and replies to you, plus unread chats and channels (chats you muted in Teams are marked). Each mention line ends with the `[c:…]` ref of its chat. Use it for "what is new". |
 | `teams_search` | `m365 teams search` | Full-text search across your Teams chats and channels. Each hit links to its conversation. |
 | `teams_file` | `m365 teams files` | Lists files shared in a chat, reads the text of one (PDF, DOCX, PPTX, XLSX, and text files such as .txt, .md, .csv, .json), or saves files of any type with `save_to` (`--save DIR`; one file with `name`, else every file in the recent 40 messages). Existing files are never overwritten; only files in your organization's SharePoint are downloaded. |
