@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Annotated, cast
 
@@ -75,6 +76,7 @@ def _reading_commands(app: typer.Typer, api: Callable[[], MailApi], get_ctx: Con
         preview: Annotated[
             bool, typer.Option("--preview", "-p", help="Show the start of each body.")
         ] = False,
+        as_json: Annotated[bool, typer.Option("--json", help="Print structured JSON.")] = False,
     ) -> None:
         """List/search mail, newest first."""
         query = MailQuery(
@@ -90,14 +92,18 @@ def _reading_commands(app: typer.Typer, api: Callable[[], MailApi], get_ctx: Con
             flagged=flagged,
             limit=limit or get_ctx().settings.list_limit,
         )
-        typer.echo(render.summaries(api().find(query, offset=offset, preview=preview)))
+        page = api().find(query, offset=offset, preview=preview)
+        typer.echo(page.model_dump_json() if as_json else render.summaries(page))
 
     @app.command()
     def read(
-        ref: Ref, full: Annotated[bool, typer.Option("--full", help="Include quoted history.")] = False
+        ref: Ref,
+        full: Annotated[bool, typer.Option("--full", help="Include quoted history.")] = False,
+        as_json: Annotated[bool, typer.Option("--json", help="Print structured JSON.")] = False,
     ) -> None:
         """Read one mail as plain text."""
-        typer.echo(render.message(api().read(ref, full=full)))
+        msg = api().read(ref, full=full)
+        typer.echo(msg.model_dump_json() if as_json else render.message(msg))
 
     @app.command()
     def digest(
@@ -112,10 +118,16 @@ def _reading_commands(app: typer.Typer, api: Callable[[], MailApi], get_ctx: Con
 
     @app.command()
     def thread(
-        ref: Ref, full: Annotated[bool, typer.Option("--full", help="Keep quoted history.")] = False
+        ref: Ref,
+        full: Annotated[bool, typer.Option("--full", help="Keep quoted history.")] = False,
+        as_json: Annotated[bool, typer.Option("--json", help="Print structured JSON.")] = False,
     ) -> None:
         """Show the whole conversation of a mail, oldest first."""
-        typer.echo(render.thread(api().thread(ref, full=full)))
+        msgs = api().thread(ref, full=full)
+        if as_json:
+            typer.echo(json.dumps([m.model_dump(mode="json") for m in msgs], ensure_ascii=False))
+        else:
+            typer.echo(render.thread(msgs))
 
     @app.command()
     def waiting(

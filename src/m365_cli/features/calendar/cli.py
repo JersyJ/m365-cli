@@ -49,13 +49,14 @@ def _reading_commands(app: typer.Typer, api: Callable[[], CalendarApi]) -> None:
         owner: Annotated[str | None, typer.Option("--owner", help="A colleague's shared calendar.")] = None,
         limit: Annotated[int, typer.Option("--limit", "-n")] = 50,
         offset: Annotated[int, typer.Option("--offset")] = 0,
+        as_json: Annotated[bool, typer.Option("--json", help="Print structured JSON.")] = False,
     ) -> None:
         """List events."""
         s = parse_when(start)
         page = api().find(
             s, period_end(s, end, days), offset=offset, limit=limit, include_canceled=canceled, owner=owner
         )
-        typer.echo(render.events(page))
+        typer.echo(page.model_dump_json() if as_json else render.events(page))
 
     @app.command()
     def read(ref: Ref) -> None:
