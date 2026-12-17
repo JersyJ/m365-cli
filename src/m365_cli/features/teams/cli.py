@@ -54,9 +54,11 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
     def digest(
         all_: Annotated[bool, typer.Option("--all", help="Include read mentions too.")] = False,
         limit: Annotated[int, typer.Option("--limit", "-n")] = 15,
+        as_json: Annotated[bool, typer.Option("--json", help="Print structured JSON.")] = False,
     ) -> None:
         """What needs you on Teams: mentions/replies and unread conversations."""
-        typer.echo(render.digest(api().digest(unread_only=not all_, limit=limit)))
+        result = api().digest(unread_only=not all_, limit=limit)
+        typer.echo(result.model_dump_json() if as_json else render.digest(result))
 
     @app.command()
     def read(
@@ -65,10 +67,11 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
         since: Annotated[str | None, typer.Option("--since", help="e.g. '2d', 'today'.")] = None,
         older: Annotated[str | None, typer.Option("--older", help="Cursor from a previous call.")] = None,
         full: Annotated[bool, typer.Option("--full", help="Do not cut long messages.")] = False,
+        as_json: Annotated[bool, typer.Option("--json", help="Print structured JSON.")] = False,
     ) -> None:
         """Show the newest messages of a chat."""
         page = api().read(chat, limit=limit, since=parse_since(since) if since else None, older=older)
-        typer.echo(render.messages(page, full=full))
+        typer.echo(page.model_dump_json() if as_json else render.messages(page, full=full))
 
     @app.command()
     def search(
