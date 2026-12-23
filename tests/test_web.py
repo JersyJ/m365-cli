@@ -163,7 +163,10 @@ class _Ws:
     def send(self, text: str) -> None:
         if self.fail == "closed":
             raise ConnectionClosedError(None, None)
-        self.sent.append(json.loads(text))
+        msg = json.loads(text)
+        if self.fail == "closed-on-call" and ".call(" in msg.get("params", {}).get("expression", ""):
+            raise ConnectionClosedError(None, None)
+        self.sent.append(msg)
 
     def recv(self, timeout: float | None = None) -> str:
         if self.fail == "timeout":
@@ -766,9 +769,13 @@ def test_outlook_resolve_many_batches_names_and_skips_direct_emails(monkeypatch,
 def test_post_is_not_replayed_on_disconnect_or_batch_timeout(monkeypatch, tmp_path):
     fresh = _Ws()
     app, started = _app(monkeypatch, tmp_path, [_Ws("closed"), fresh])
+    assert app._call({"method": "POST", "path": "/send"}) == {"status": 200}
+    assert started == [1]
+
+    app_mid, started_mid = _app(monkeypatch, tmp_path, [_Ws("closed-on-call"), _Ws()])
     with pytest.raises(ConnectionLostError):
-        app._call({"method": "POST", "path": "/send"})
-    assert started == [] and app._cdp is None
+        app_mid._call({"method": "POST", "path": "/send"})
+    assert started_mid == [] and app_mid._cdp is None
 
     app2 = _App(BrowserConfig(port=1, profile_dir=tmp_path))
     sent_calls: list[str] = []
@@ -865,4 +872,5 @@ def test_connect_tab_reuses_matching_login_tabs_without_opening_extras(monkeypat
     monkeypatch.setattr(browser, "open_cdp", lambda ws: connected.append(ws) or ws)
     browser.connect_tab("https://outlook.cloud.microsoft/mail/", ("outlook.cloud.microsoft",), app="Outlook")
     browser.connect_tab("https://teams.cloud.microsoft/", ("teams.cloud.microsoft",), app="Teams")
-    assert connected == ["ws://tab-outlook", "ws://tab-teams"] and opened == []
+    browser.connect_tab("https://outlook.cloud.microsoft/mail/", ("outlook.cloud.microsoft",), app="Outlook")
+    assert connected == ["ws://tab-outlook", "ws://tab-teams", "ws://tab-outlook"] and opened == []

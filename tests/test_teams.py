@@ -1005,6 +1005,34 @@ def test_teams_adaptive_page_size_and_digest_batching(tmp_path: Path) -> None:
         svc3._refs, svc3._store = svc._refs, svc._store
         dig = svc3.digest(limit=5)
         assert len(dig.unread) == 1 and dig.mentions == []
+
+        class _CachedFailMentions(_Session):
+            def request(self, service: str, path: str, **kwargs: Any) -> Any:
+                if "48:mentions" in path:
+                    from m365_cli.backends.teams.session import TeamsApiError
+
+                    raise TeamsApiError("500", 500)
+                return super().request(service, path, **kwargs)
+
+        cached_session = _CachedFailMentions()
+        cached_session.remember_conversations(
+            [
+                {
+                    **conv,
+                    "properties": {"consumptionhorizon": "100;100;100"},
+                    "lastMessage": {
+                        "id": "200",
+                        "from": OTHER,
+                        "originalarrivaltime": "2026-12-22T12:00:00Z",
+                    },
+                }
+            ],
+            page_size=500,
+        )
+        svc4 = _service_with(cached_session)
+        svc4._refs, svc4._store = svc._refs, svc._store
+        dig2 = svc4.digest(limit=5)
+        assert len(dig2.unread) == 1 and dig2.mentions == []
     finally:
         svc._refs.close()
         svc._store.close()

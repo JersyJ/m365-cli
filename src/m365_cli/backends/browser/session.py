@@ -121,7 +121,7 @@ class Browser:
         """Remember the browser settings; the browser starts only when a tab connects."""
         self.config = config
         self._lock = threading.Lock()
-        self._claimed_tabs: set[str] = set()
+        self._claimed_tabs: dict[str, str] = {}
 
     def resolved_executable(self) -> Path | None:
         """First matching browser executable on disk, or None."""
@@ -176,26 +176,30 @@ class Browser:
                 tabs = self.wait_for_tabs()
             tab = next((t for t in tabs if host_of(t.get("url", "")) in hosts), None)
             if tab is None:
-                tab = self._matching_login_tab(tabs, hosts, allow_any=started)
+                tab = self._matching_login_tab(tabs, hosts, app=app, allow_any=started)
             opened = tab is None
             if tab is None:
                 tab = self.open_tab(url, app=app)
             if ws := str(tab.get("webSocketDebuggerUrl") or ""):
-                self._claimed_tabs.add(ws)
+                self._claimed_tabs[app] = ws
         cdp = self.open_cdp(str(tab["webSocketDebuggerUrl"]))
         if minimize and (started or opened) and self.config.window == "minimized":
             self.minimize_window(cdp)
         return cdp
 
     def _matching_login_tab(
-        self, tabs: list[dict[str, Any]], hosts: tuple[str, ...], *, allow_any: bool
+        self, tabs: list[dict[str, Any]], hosts: tuple[str, ...], *, app: str, allow_any: bool
     ) -> dict[str, Any] | None:
+        other_claimed = {ws for owner, ws in self._claimed_tabs.items() if owner != app}
         login_tabs = [
             t
             for t in tabs
             if host_of(t.get("url", "")) in LOGIN_HOSTS
-            and str(t.get("webSocketDebuggerUrl") or "") not in self._claimed_tabs
+            and str(t.get("webSocketDebuggerUrl") or "") not in other_claimed
         ]
+        own_ws = self._claimed_tabs.get(app)
+        if own_ws and (own := next((t for t in login_tabs if t.get("webSocketDebuggerUrl") == own_ws), None)):
+            return own
         for tab in login_tabs:
             decoded = urllib.parse.unquote(str(tab.get("url", ""))).lower()
             if any(h in decoded for h in hosts):
@@ -421,6 +425,11 @@ class PageSession:
 
     def _eval_hook(self, expr: str, *, cdp_timeout: float, retry_disconnect: bool = True) -> Any:
         with self._lock:
+            if not retry_disconnect and self._cdp is not None:
+                try:
+                    self._cdp.evaluate("1", timeout=5)
+                except ConnectionLostError:
+                    self._reset_cdp()
             for attempt in range(2):
                 cdp = self._cdp
                 if cdp is None:

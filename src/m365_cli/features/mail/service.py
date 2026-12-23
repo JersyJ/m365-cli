@@ -229,31 +229,15 @@ class MailService:
     ) -> tuple[list[dict[str, Any]], bool]:
         """Full-text search (the server allows no other filter or order with it), then the other filters."""
         text = (query.text or "").replace('"', " ").strip()
-        need = offset + count + 1
-        has_extra = bool(
-            allowed is not None
-            or query.unread_only
-            or query.since
-            or query.until
-            or query.sender
-            or query.subject
-            or query.has_attachments is not None
-            or query.flagged is not None
-        )
-        fast_first_page = offset == 0 and not has_extra
-        page_size = min(_SEARCH_PAGE, max(50, need * 2)) if fast_first_page else _SEARCH_PAGE
+        page_size = min(_SEARCH_PAGE, max(50, (offset + count + 1) * 2))
         params = {"$search": f'"{text}"', "$select": select, "$top": str(page_size)}
         if expand:
             params["$expand"] = _EXPAND_CLASS
-        matched: list[dict[str, Any]] = []
-        stop_at = max(need, page_size) if fast_first_page else _SEARCH_MAX
-        for m in self._web.rest_pages(f"{base}?{_params(params)}", max_items=_SEARCH_MAX, mailbox=mailbox):
-            if _matches(m, query) and (allowed is None or m.get("ParentFolderId") in allowed):
-                matched.append(m)
-                if len(matched) >= stop_at:
-                    break
-        matched.sort(key=lambda m: from_utc(m.get("ReceivedDateTime")) or datetime.min, reverse=True)
-        items, more = take_page(matched, offset=offset, limit=count)
+        found = self._web.rest_pages(f"{base}?{_params(params)}", max_items=_SEARCH_MAX, mailbox=mailbox)
+        matching = (
+            m for m in found if _matches(m, query) and (allowed is None or m.get("ParentFolderId") in allowed)
+        )
+        items, more = take_page(matching, offset=offset, limit=count)
         ids = self._web.immutable_ids([m["Id"] for m in items], mailbox=mailbox)
         return [{**m, "Id": new} for m, new in zip(items, ids, strict=True)], more
 

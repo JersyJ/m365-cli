@@ -9,7 +9,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from m365_cli.backends.teams.session import TeamsAuthError
+from m365_cli.backends.teams.session import TeamsApiError, TeamsAuthError
 from m365_cli.core.doctext import extract_bytes
 from m365_cli.core.errors import BackendUnavailableError, InvalidInputError, M365Error, NotFoundError
 from m365_cli.core.markup import BodyFormat
@@ -497,7 +497,7 @@ class TeamsService:
                 )
                 if isinstance(direct, dict) and direct.get("id"):
                     return self._chat(direct), None
-            except NotFoundError:
+            except (NotFoundError, TeamsApiError):
                 pass
             except TeamsAuthError as exc:
                 if "(403)" not in str(exc):
@@ -701,7 +701,7 @@ class TeamsService:
         else:
             try:
                 reply = self._session.request(CHAT, mentions_path) or {}
-            except NotFoundError:
+            except M365Error:
                 reply = {}
         unread = self.chats(unread_only=True, limit=limit).items
         mentions: list[Mention] = []
