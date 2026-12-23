@@ -777,6 +777,10 @@ def test_post_is_not_replayed_on_disconnect_or_batch_timeout(monkeypatch, tmp_pa
         app_mid._call({"method": "POST", "path": "/send"})
     assert started_mid == [] and app_mid._cdp is None
 
+    app_hung, started_hung = _app(monkeypatch, tmp_path, [_Ws("timeout"), _Ws()])
+    assert app_hung._call({"method": "POST", "path": "/send"}) == {"status": 200}
+    assert started_hung == [1]
+
     app2 = _App(BrowserConfig(port=1, profile_dir=tmp_path))
     sent_calls: list[str] = []
     monkeypatch.setattr(

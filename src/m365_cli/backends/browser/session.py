@@ -428,7 +428,7 @@ class PageSession:
             if not retry_disconnect and self._cdp is not None:
                 try:
                     self._cdp.evaluate("1", timeout=5)
-                except ConnectionLostError:
+                except BackendUnavailableError:
                     self._reset_cdp()
             for attempt in range(2):
                 cdp = self._cdp
