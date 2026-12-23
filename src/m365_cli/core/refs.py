@@ -118,6 +118,11 @@ class RefStore:
                 (key, json.dumps(value), time.time() + ttl),
             )
 
+    def clear_meta(self, prefix: str) -> None:
+        """Delete all persisted metadata entries whose key starts with `prefix`."""
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM meta WHERE key LIKE ?", (f"{prefix}%",))
+
     def close(self) -> None:
         """Close the SQLite connection."""
         with self._lock:

@@ -761,3 +761,108 @@ def test_outlook_resolve_many_batches_names_and_skips_direct_emails(monkeypatch,
         ("Petr", "petr@example.com"),
     ]
     assert len(batched) == 1 and len(batched[0]) == 2
+
+
+def test_post_is_not_replayed_on_disconnect_or_batch_timeout(monkeypatch, tmp_path):
+    fresh = _Ws()
+    app, started = _app(monkeypatch, tmp_path, [_Ws("closed"), fresh])
+    with pytest.raises(ConnectionLostError):
+        app._call({"method": "POST", "path": "/send"})
+    assert started == [] and app._cdp is None
+
+    app2 = _App(BrowserConfig(port=1, profile_dir=tmp_path))
+    sent_calls: list[str] = []
+    monkeypatch.setattr(
+        app2,
+        "_call_many",
+        lambda payloads, *, limit=6: [{"status": 0, "error": "timeout", "timeout": True}],
+    )
+    monkeypatch.setattr(app2, "_send", lambda **kw: sent_calls.append(str(kw["path"])) or {"ok": True})
+    with pytest.raises(BackendUnavailableError, match="timeout"):
+        app2._send_many([{"service": "self", "path": "/attach", "method": "POST"}])
+    assert sent_calls == []
+
+    monkeypatch.setattr(
+        app2,
+        "_call_many",
+        lambda payloads, *, limit=6: [{"status": 0, "error": "no-token x"}],
+    )
+    assert app2._send_many([{"service": "self", "path": "/attach", "method": "POST"}]) == [{"ok": True}]
+    assert sent_calls == ["/attach"]
+
+
+def test_call_many_scales_cdp_timeout_with_batch_size(monkeypatch, tmp_path):
+    app = _App(BrowserConfig(port=1, profile_dir=tmp_path))
+    timeouts: list[float] = []
+
+    def fake_eval(expr: str, *, cdp_timeout: float, retry_disconnect: bool = True):
+        timeouts.append(cdp_timeout)
+        return [{"status": 200}] * 24
+
+    monkeypatch.setattr(app, "_eval_hook", fake_eval)
+    app._call_many([{"path": f"/{i}", "timeoutMs": 25_000} for i in range(24)], limit=6)
+    assert timeouts == [110.0]
+
+
+def test_outlook_clears_persisted_meta_on_account_switch(monkeypatch, tmp_path):
+    from m365_cli.backends.outlook_web.session import OUTLOOK_AUD, OutlookWebSession
+    from m365_cli.core.refs import RefStore
+
+    store = RefStore(tmp_path / "refs.sqlite3")
+    try:
+        s1 = OutlookWebSession(BrowserConfig(port=1, profile_dir=tmp_path / "prof"), meta=store)
+        s1._is_ready({"me": {"upn": "a@example.com"}, "bearers": {OUTLOOK_AUD: 3600}})
+        monkeypatch.setattr(s1, "rest", lambda p, **k: {"TimeZone": "UTC"})
+        assert s1.timezone() == "UTC"
+
+        s2 = OutlookWebSession(BrowserConfig(port=1, profile_dir=tmp_path / "prof"), meta=store)
+        s2._is_ready({"me": {"upn": "b@example.com"}, "bearers": {OUTLOOK_AUD: 3600}})
+        monkeypatch.setattr(s2, "rest", lambda p, **k: {"TimeZone": "Central Europe Standard Time"})
+        assert s2.timezone() == "Central Europe Standard Time"
+    finally:
+        store.close()
+
+
+def test_wsl_helpers_handle_subprocess_timeout(monkeypatch):
+    import subprocess
+
+    from m365_cli.backends.browser import wsl
+
+    wsl.networking_mode.cache_clear()
+    wsl.windows_local_appdata.cache_clear()
+    monkeypatch.setattr(wsl, "is_wsl", lambda: True)
+    monkeypatch.setattr(wsl.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(wsl.Path, "exists", lambda self: True)
+
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="x", timeout=1)
+
+    monkeypatch.setattr(wsl.subprocess, "run", boom)
+    try:
+        assert wsl.networking_mode() == "nat"
+        assert wsl.windows_local_appdata() is None
+    finally:
+        wsl.networking_mode.cache_clear()
+        wsl.windows_local_appdata.cache_clear()
+
+
+def test_connect_tab_reuses_matching_login_tabs_without_opening_extras(monkeypatch, tmp_path):
+    browser = Browser(BrowserConfig(port=1, profile_dir=tmp_path, window="normal"))
+    opened: list[str] = []
+    tabs = [
+        {
+            "url": "https://login.microsoftonline.com/oauth2?redirect_uri=https%3A%2F%2Foutlook.cloud.microsoft%2F",
+            "webSocketDebuggerUrl": "ws://tab-outlook",
+        },
+        {
+            "url": "https://login.microsoftonline.com/oauth2?redirect_uri=https%3A%2F%2Fteams.cloud.microsoft%2F",
+            "webSocketDebuggerUrl": "ws://tab-teams",
+        },
+    ]
+    connected: list[str] = []
+    monkeypatch.setattr(browser, "tabs", lambda: tabs)
+    monkeypatch.setattr(browser, "open_tab", lambda url, **k: opened.append(url) or tabs[0])
+    monkeypatch.setattr(browser, "open_cdp", lambda ws: connected.append(ws) or ws)
+    browser.connect_tab("https://outlook.cloud.microsoft/mail/", ("outlook.cloud.microsoft",), app="Outlook")
+    browser.connect_tab("https://teams.cloud.microsoft/", ("teams.cloud.microsoft",), app="Teams")
+    assert connected == ["ws://tab-outlook", "ws://tab-teams"] and opened == []

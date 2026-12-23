@@ -191,11 +191,27 @@ class TeamsSession(PageSession):
             service=service, path=path, method=method, body=body, auth=auth, headers=headers, raw=raw
         )
 
+    def login(self, *, wait: float = 180, on_prompt: Callable[[], None] | None = None) -> dict[str, Any]:
+        """Sign in interactively and clear cached account/conversation state."""
+        with self._cache_lock:
+            self._me_cache = None
+            self._chat_service_cache = ""
+            self._onedrive_cache = ""
+            self._convs_cache = None
+        return super().login(wait=wait, on_prompt=on_prompt)
+
     def request_many(
-        self, service: str, paths: list[str], *, auth: tuple[Auth, ...] = ("skype",)
+        self,
+        service: str,
+        paths: list[str],
+        *,
+        auth: tuple[Auth, ...] = ("skype",),
+        return_errors: bool = False,
     ) -> list[Any]:
         """Run several Teams GET requests concurrently inside the tab."""
-        return self._send_many([{"service": service, "path": p, "auth": auth} for p in paths])
+        return self._send_many(
+            [{"service": service, "path": p, "auth": auth} for p in paths], return_errors=return_errors
+        )
 
     def upload(self, upload_url: str, data: bytes) -> Any:
         """Send bytes to an upload session in chunks and return the last answer (the new item)."""

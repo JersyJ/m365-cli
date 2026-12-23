@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 16;
+  const VERSION = 17;
   if (window.__m365cli && window.__m365cli.version === VERSION) return;
 
   window.addEventListener('beforeunload', (e) => {
@@ -201,7 +201,7 @@
       method: req.method || 'GET',
       headers,
       credentials: 'omit',
-      redirect: 'manual',
+      redirect: req.binary ? 'follow' : 'manual',
       signal: AbortSignal.timeout(req.timeoutMs || 25000),
     };
     if (req.bodyBase64) {
@@ -212,7 +212,11 @@
     }
     try {
       const response = await originalFetch(base + req.path, init);
-      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      if (
+        response.type === 'opaqueredirect' ||
+        (response.status >= 300 && response.status < 400) ||
+        (response.url && /^https?:\/\/login\.(microsoftonline|microsoft|live)\.com\b/i.test(response.url))
+      ) {
         return { status: 401, body: 'redirected to sign-in' };
       }
       const out = { status: response.status, retryAfter: response.headers.get('Retry-After') };

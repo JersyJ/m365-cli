@@ -499,6 +499,9 @@ class TeamsService:
                     return self._chat(direct), None
             except NotFoundError:
                 pass
+            except TeamsAuthError as exc:
+                if "(403)" not in str(exc):
+                    raise
         for conv in self._conversations:
             if rules.other_member_mri(str(conv.get("id", "")), self._me.mri) == person.mri:
                 return self._chat(conv), None
@@ -686,14 +689,15 @@ class TeamsService:
         convs_path = f"/v1/users/ME/conversations?view=msnp24Equivalent&pageSize={_LIST_SIZE}"
         reply: dict[str, Any] = {}
         if "_conversations" not in self.__dict__ and self._session.cached_conversations(_LIST_SIZE) is None:
-            try:
-                convs_reply, mentions_reply = self._session.request_many(CHAT, [convs_path, mentions_path])
-                convs = self._filter_listed(convs_reply)[0]
-                self._session.remember_conversations(convs, page_size=_LIST_SIZE)
-                self.__dict__["_conversations"] = convs
-                reply = mentions_reply or {}
-            except NotFoundError:
-                reply = {}
+            convs_reply, mentions_reply = self._session.request_many(
+                CHAT, [convs_path, mentions_path], return_errors=True
+            )
+            if isinstance(convs_reply, M365Error):
+                raise convs_reply
+            convs = self._filter_listed(convs_reply)[0]
+            self._session.remember_conversations(convs, page_size=_LIST_SIZE)
+            self.__dict__["_conversations"] = convs
+            reply = {} if isinstance(mentions_reply, M365Error) else (mentions_reply or {})
         else:
             try:
                 reply = self._session.request(CHAT, mentions_path) or {}

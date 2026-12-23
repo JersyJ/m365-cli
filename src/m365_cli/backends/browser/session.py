@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -31,7 +32,7 @@ _PICK_SINGLE_ACCOUNT = """(() => {
   tiles[0].click();
   return true;
 })()"""
-HOOK_VERSION = 16
+HOOK_VERSION = 17
 _START_WAIT = 25
 _READY_WAIT = 60
 _LOGIN_GRACE = 5
@@ -120,6 +121,7 @@ class Browser:
         """Remember the browser settings; the browser starts only when a tab connects."""
         self.config = config
         self._lock = threading.Lock()
+        self._claimed_tabs: set[str] = set()
 
     def resolved_executable(self) -> Path | None:
         """First matching browser executable on disk, or None."""
@@ -173,15 +175,32 @@ class Browser:
                 self.start(url)
                 tabs = self.wait_for_tabs()
             tab = next((t for t in tabs if host_of(t.get("url", "")) in hosts), None)
-            if tab is None and started:
-                tab = next((t for t in tabs if host_of(t.get("url", "")) in LOGIN_HOSTS), None)
+            if tab is None:
+                tab = self._matching_login_tab(tabs, hosts, allow_any=started)
             opened = tab is None
             if tab is None:
                 tab = self.open_tab(url, app=app)
+            if ws := str(tab.get("webSocketDebuggerUrl") or ""):
+                self._claimed_tabs.add(ws)
         cdp = self.open_cdp(str(tab["webSocketDebuggerUrl"]))
         if minimize and (started or opened) and self.config.window == "minimized":
             self.minimize_window(cdp)
         return cdp
+
+    def _matching_login_tab(
+        self, tabs: list[dict[str, Any]], hosts: tuple[str, ...], *, allow_any: bool
+    ) -> dict[str, Any] | None:
+        login_tabs = [
+            t
+            for t in tabs
+            if host_of(t.get("url", "")) in LOGIN_HOSTS
+            and str(t.get("webSocketDebuggerUrl") or "") not in self._claimed_tabs
+        ]
+        for tab in login_tabs:
+            decoded = urllib.parse.unquote(str(tab.get("url", ""))).lower()
+            if any(h in decoded for h in hosts):
+                return tab
+        return login_tabs[0] if (allow_any or login_tabs) and login_tabs else None
 
     def open_cdp(self, ws_url: str) -> CdpConnection:
         """Open a DevTools WebSocket connection, routing through the WSL bridge when needed."""
@@ -400,7 +419,7 @@ class PageSession:
             with contextlib.suppress(OSError, M365Error):
                 cdp.close()
 
-    def _eval_hook(self, expr: str, *, cdp_timeout: float) -> Any:
+    def _eval_hook(self, expr: str, *, cdp_timeout: float, retry_disconnect: bool = True) -> Any:
         with self._lock:
             for attempt in range(2):
                 cdp = self._cdp
@@ -410,7 +429,7 @@ class PageSession:
                     reply = cdp.evaluate(expr, timeout=cdp_timeout)
                 except ConnectionLostError:
                     self._reset_cdp()
-                    if attempt == 0:
+                    if attempt == 0 and retry_disconnect:
                         continue
                     raise
                 except BackendUnavailableError:
@@ -427,12 +446,13 @@ class PageSession:
 
     def _call(self, payload: dict[str, Any]) -> dict[str, Any]:
         timeout_ms = int(payload.get("timeoutMs") or _FETCH_TIMEOUT_MS)
+        method = str(payload.get("method") or "GET").upper()
         expr = (
             f"window.__m365cli && window.__m365cli.version === {HOOK_VERSION} "
             f"? window.__m365cli.call({json.dumps(payload)}) "
             ': {status: 0, error: "not-ready"}'
         )
-        reply = self._eval_hook(expr, cdp_timeout=timeout_ms / 1000 + 10)
+        reply = self._eval_hook(expr, cdp_timeout=timeout_ms / 1000 + 10, retry_disconnect=method == "GET")
         return reply if isinstance(reply, dict) else {"status": 0, "error": "no answer"}
 
     def _call_many(self, payloads: list[dict[str, Any]], *, limit: int = 6) -> list[dict[str, Any]]:
@@ -440,12 +460,15 @@ class PageSession:
             return []
         if len(payloads) == 1:
             return [self._call(payloads[0])]
+        waves = math.ceil(len(payloads) / max(1, limit))
+        per_req = max(int(p.get("timeoutMs") or _FETCH_TIMEOUT_MS) for p in payloads)
+        all_gets = all(str(p.get("method") or "GET").upper() == "GET" for p in payloads)
         expr = (
             f"window.__m365cli && window.__m365cli.version === {HOOK_VERSION} "
             f"? window.__m365cli.callMany({json.dumps(payloads)}, {limit}) "
             ': {status: 0, error: "not-ready"}'
         )
-        reply = self._eval_hook(expr, cdp_timeout=60)
+        reply = self._eval_hook(expr, cdp_timeout=waves * (per_req / 1000) + 10, retry_disconnect=all_gets)
         if isinstance(reply, list) and len(reply) == len(payloads):
             return [r if isinstance(r, dict) else {"status": 0, "error": "no answer"} for r in reply]
         return [{"status": 0, "error": "no answer"} for _ in payloads]
@@ -462,8 +485,10 @@ class PageSession:
         except ValueError:
             return text
 
-    def _send_many(self, specs: list[dict[str, Any]], *, limit: int = 6) -> list[Any]:
-        """Run HTTP requests concurrently in chunks, renewing once on batch 401 and retrying outliers."""
+    def _send_many(
+        self, specs: list[dict[str, Any]], *, limit: int = 6, return_errors: bool = False
+    ) -> list[Any]:
+        """Run HTTP requests concurrently in chunks, renewing once on batch 401 and retrying safe outliers."""
         if not specs:
             return []
         results: list[Any] = []
@@ -493,25 +518,48 @@ class PageSession:
                     and str(r.get("error", "")).startswith(("no-skype-token", "no-token"))
                 )
             ]
+            renewed_indices: set[int] = set()
             if len(auth_failed) > 1:
                 self._renew(seen_gen)
+                renewed_indices = set(auth_failed)
                 retry_replies = self._call_many([payloads[i] for i in auth_failed], limit=limit)
                 for idx, rep in zip(auth_failed, retry_replies, strict=True):
                     replies[idx] = rep
-            for spec, reply in zip(chunk, replies, strict=True):
-                status = int(reply.get("status") or 0)
-                if 200 <= status < 300:
-                    results.append(self._decode_ok(reply, binary=bool(spec.get("binary"))))
-                elif status in (0, 401, 429):
-                    results.append(self._send(**spec))
-                else:
-                    raise self._http_error(
-                        status,
-                        str(reply.get("body") or ""),
-                        str(spec.get("method", "GET")),
-                        str(spec["path"]),
+            for idx, (spec, reply) in enumerate(zip(chunk, replies, strict=True)):
+                try:
+                    results.append(
+                        self._finish_batch_item(spec, reply, already_renewed=idx in renewed_indices)
                     )
+                except M365Error as exc:
+                    if not return_errors:
+                        raise
+                    results.append(exc)
         return results
+
+    def _finish_batch_item(
+        self, spec: dict[str, Any], reply: dict[str, Any], *, already_renewed: bool
+    ) -> Any:
+        status = int(reply.get("status") or 0)
+        binary = bool(spec.get("binary"))
+        method = str(spec.get("method", "GET")).upper()
+        if 200 <= status < 300:
+            return self._decode_ok(reply, binary=binary)
+        if status == 0:
+            error = str(reply.get("error", "no answer"))
+            if error.startswith(("no-skype-token", "no-token")):
+                if already_renewed:
+                    raise self._missing_token_error(error, binary=binary)
+                return self._send(**spec)
+            if reply.get("timeout") and method == "GET":
+                return self._send(**spec)
+            raise BackendUnavailableError(f"{self.app} request failed: {error}")
+        if status == 401:
+            if already_renewed:
+                raise self._http_error(401, str(reply.get("body") or ""), method, str(spec["path"]))
+            return self._send(**spec)
+        if status == 429:
+            return self._send(**spec)
+        raise self._http_error(status, str(reply.get("body") or ""), method, str(spec["path"]))
 
     def _send(
         self,

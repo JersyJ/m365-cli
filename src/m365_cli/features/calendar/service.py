@@ -186,8 +186,13 @@ class CalendarService:
         check_period(start, end)
         box: str | None = None
         if owner:
-            resolved = self._web.resolve(owner)
-            box = resolved[1] if resolved else self._web.mailbox(owner)
+            try:
+                box = self._web.mailbox(owner)
+            except NotFoundError:
+                resolved = self._web.resolve(owner)
+                if resolved is None:
+                    raise
+                box = resolved[1]
         summaries = (self._summary(ev, box) for ev in self._view(start, end, box))
         visible = (s for s in summaries if include_canceled or not s.canceled)
         items, more = take_page(visible, offset=offset, limit=limit)

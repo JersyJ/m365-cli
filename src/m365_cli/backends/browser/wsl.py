@@ -58,7 +58,7 @@ def networking_mode() -> str:
         out = subprocess.run(
             [wslinfo, "--networking-mode"], capture_output=True, text=True, timeout=2, check=False
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return "nat"
     return out.stdout.strip().lower() or "nat"
 
@@ -75,7 +75,7 @@ def windows_local_appdata() -> Path | None:
         out = subprocess.run(
             [cmd, "/c", "echo", "%LOCALAPPDATA%"], capture_output=True, text=True, timeout=3, check=False
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     raw = out.stdout.strip()
     if not raw or "%" in raw:
@@ -128,6 +128,17 @@ def _powershell() -> str:
     raise OSError("powershell.exe not found; cannot bridge WSL NAT mode to Windows 127.0.0.1.")
 
 
+def _reap(proc: subprocess.Popen[bytes], *, timeout: float = 2.0, kill_first: bool = False) -> None:
+    if kill_first:
+        with contextlib.suppress(OSError):
+            proc.kill()
+    try:
+        proc.wait(timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
 def open_tcp(port: int, *, timeout: float = 5.0) -> socket.socket:
     """Open a socket connected to Windows 127.0.0.1:`port` through WSL interop (no firewall needed).
 
@@ -147,9 +158,7 @@ def open_tcp(port: int, *, timeout: float = 5.0) -> socket.socket:
     fd = proc.stdout.fileno()
     ready, _, _ = select.select([fd], [], [], timeout + 4.0)
     if not ready or os.read(fd, 1) != b"\x00":
-        with contextlib.suppress(OSError):
-            proc.kill()
-            proc.wait(timeout=2)
+        _reap(proc, kill_first=True)
         raise OSError(f"Cannot connect to Windows 127.0.0.1:{port} via WSL interop.")
 
     client_sock, pump_sock = socket.socketpair()
@@ -167,11 +176,7 @@ def open_tcp(port: int, *, timeout: float = 5.0) -> socket.socket:
         finally:
             with contextlib.suppress(OSError):
                 proc.stdin.close()
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    proc.kill()
+            _reap(proc, timeout=1.5)
 
     def from_win() -> None:
         try:
@@ -186,8 +191,7 @@ def open_tcp(port: int, *, timeout: float = 5.0) -> socket.socket:
                 pump_sock.close()
             with contextlib.suppress(OSError):
                 proc.stdout.close()
-            with contextlib.suppress(OSError):
-                proc.wait(timeout=2)
+            _reap(proc)
 
     threading.Thread(target=to_win, name="wsl-cdp-tx", daemon=True).start()
     threading.Thread(target=from_win, name="wsl-cdp-rx", daemon=True).start()

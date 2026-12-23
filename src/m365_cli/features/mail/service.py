@@ -150,16 +150,17 @@ class MailService:
         well_known = _WELL_KNOWN.get(parts[0].lower())
         if len(parts) == 1 and well_known:
             return well_known, _WELL_KNOWN_LABELS[well_known]
-        folders = self._web.folders(mailbox)
-        first = next((f for f in folders if well_known and f["WellKnownName"] == well_known), None)
-        first = first or next((f for f in folders if f["path"].lower() == parts[0].lower()), None)
-        if first is None:
-            raise NotFoundError(f"Folder {parts[0]!r} not found.")
-        path = "/".join([first["path"], *parts[1:]]).lower()
-        found = next((f for f in folders if f["path"].lower() == path), None)
-        if found is None:
-            raise NotFoundError(f"Folder {name!r} not found.")
-        return str(found["Id"]), str(found["path"])
+        for refresh in (False, True):
+            folders = self._web.folders(mailbox, refresh=refresh)
+            first = next((f for f in folders if well_known and f["WellKnownName"] == well_known), None)
+            first = first or next((f for f in folders if f["path"].lower() == parts[0].lower()), None)
+            if first is None:
+                continue
+            path = "/".join([first["path"], *parts[1:]]).lower()
+            found = next((f for f in folders if f["path"].lower() == path), None)
+            if found is not None:
+                return str(found["Id"]), str(found["path"])
+        raise NotFoundError(f"Folder {name!r} not found.")
 
     def _folder_path(self, folder_id: str, mailbox: str | None) -> str:
         return next((f["path"] for f in self._web.folders(mailbox) if f["Id"] == folder_id), "")
@@ -239,12 +240,13 @@ class MailService:
             or query.has_attachments is not None
             or query.flagged is not None
         )
-        page_size = _SEARCH_PAGE if has_extra else min(_SEARCH_PAGE, max(50, need * 2))
+        fast_first_page = offset == 0 and not has_extra
+        page_size = min(_SEARCH_PAGE, max(50, need * 2)) if fast_first_page else _SEARCH_PAGE
         params = {"$search": f'"{text}"', "$select": select, "$top": str(page_size)}
         if expand:
             params["$expand"] = _EXPAND_CLASS
         matched: list[dict[str, Any]] = []
-        stop_at = max(need, page_size)
+        stop_at = max(need, page_size) if fast_first_page else _SEARCH_MAX
         for m in self._web.rest_pages(f"{base}?{_params(params)}", max_items=_SEARCH_MAX, mailbox=mailbox):
             if _matches(m, query) and (allowed is None or m.get("ParentFolderId") in allowed):
                 matched.append(m)
@@ -310,8 +312,17 @@ class MailService:
         everywhere = query.folder.strip().lower() == ALL_FOLDERS
         select = f"{_SUMMARY},BodyPreview" if preview else _SUMMARY
         items, more, mailbox = self._messages(query, query.limit, offset=offset, select=select)
-        sent_id = self._sent_folder_id(mailbox) if everywhere else ""
-        query_is_sent = _WELL_KNOWN.get(query.folder.strip().lower()) == "sentitems"
+        folder_key = query.folder.strip().lower()
+        if everywhere:
+            sent_id = self._sent_folder_id(mailbox)
+            query_is_sent = False
+        elif folder_key in _WELL_KNOWN:
+            sent_id = ""
+            query_is_sent = _WELL_KNOWN[folder_key] == "sentitems"
+        else:
+            sent_id = self._sent_folder_id(mailbox)
+            folder_id = self._folder(query.folder, mailbox)[0]
+            query_is_sent = folder_id == "sentitems" or (bool(sent_id) and folder_id == sent_id)
         summaries = [
             self._summary(
                 m,
@@ -686,27 +697,26 @@ class MailService:
                 if sender and sender != home:
                     change["From"] = {"EmailAddress": {"Address": sender}}
                 draft = self._web.rest(f"/messages/{draft_id}", method="PATCH", mailbox=home, body=change)
-            small_bodies = [
-                _attachment_body(f"image{n:03}.{ext}", data, content_type=f"image/{ext}", content_id=cid)
-                for n, (cid, ext, data) in enumerate(images, start=1)
-            ]
-            large_files: list[tuple[Path, bytes]] = []
+            for n, (cid, ext, data) in enumerate(images, start=1):
+                self._web.rest(
+                    f"/messages/{draft_id}/attachments",
+                    method="POST",
+                    mailbox=home,
+                    body=_attachment_body(
+                        f"image{n:03}.{ext}", data, content_type=f"image/{ext}", content_id=cid
+                    ),
+                )
             for f in files:
                 raw = f.read_bytes()
                 if len(raw) <= _SIMPLE_ATTACHMENT:
-                    small_bodies.append(_attachment_body(f.name, base64.b64encode(raw).decode()))
+                    self._web.rest(
+                        f"/messages/{draft_id}/attachments",
+                        method="POST",
+                        mailbox=home,
+                        body=_attachment_body(f.name, base64.b64encode(raw).decode()),
+                    )
                 else:
-                    large_files.append((f, raw))
-            if len(small_bodies) == 1:
-                self._web.rest(
-                    f"/messages/{draft_id}/attachments", method="POST", mailbox=home, body=small_bodies[0]
-                )
-            elif len(small_bodies) > 1:
-                self._web.rest_many(
-                    [(f"/messages/{draft_id}/attachments", "POST", b, home) for b in small_bodies]
-                )
-            for f, raw in large_files:
-                self._upload_attachment(draft_id, home, f.name, raw)
+                    self._upload_attachment(draft_id, home, f.name, raw)
             if not any(draft.get(f"{k}Recipients") for k in ("To", "Cc", "Bcc")):
                 raise InvalidInputError("The draft has no recipients.")
         except Exception:

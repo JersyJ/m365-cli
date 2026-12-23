@@ -107,9 +107,41 @@ class OutlookWebSession(PageSession):
         self._cache: dict[str, Any] = {}
         self._cache_lock = threading.Lock()
         self._meta = meta
+        self._account = str(meta.get_meta(self._account_key()) or "").lower() if meta is not None else ""
+
+    def _meta_prefix(self) -> str:
+        return f"outlook:{self.browser.config.profile_dir}:"
+
+    def _account_key(self) -> str:
+        return f"{self._meta_prefix()}account"
 
     def _meta_key(self, key: str) -> str:
-        return f"outlook:{self.browser.config.profile_dir}:{key}"
+        return f"{self._meta_prefix()}{self._account}:{key}"
+
+    def clear_cache(self) -> None:
+        """Drop in-memory and persisted metadata for this browser profile."""
+        with self._cache_lock:
+            self._cache.clear()
+        if self._meta is not None:
+            self._meta.clear_meta(self._meta_prefix())
+
+    def _sync_account(self, state: dict[str, Any]) -> None:
+        upn = str((state.get("me") or {}).get("upn") or "").lower()
+        if not upn or upn == self._account:
+            return
+        if self._account:
+            self.clear_cache()
+        self._account = upn
+        if self._meta is not None:
+            self._meta.set_meta(self._account_key(), upn, ttl=_PROFILE_META_TTL)
+
+    def login(self, *, wait: float = 180, on_prompt: Callable[[], None] | None = None) -> dict[str, Any]:
+        """Sign in interactively and clear stale cached account metadata for this profile."""
+        self.clear_cache()
+        self._account = ""
+        state = super().login(wait=wait, on_prompt=on_prompt)
+        self._sync_account(state)
+        return state
 
     def _load_persisted(self, key: str, *, ttl: float | None = None) -> Any:
         if self._meta is None:
@@ -133,16 +165,18 @@ class OutlookWebSession(PageSession):
         *,
         ttl: float | None = None,
         persist_ttl: float | None = None,
+        refresh: bool = False,
     ) -> T:
-        with self._cache_lock:
-            if key in self._cache:
-                if ttl is None:
-                    return self._cache[key]
-                ts, value = self._cache[key]
-                if time.monotonic() - ts < ttl:
-                    return value
-        if persist_ttl is not None and (saved := self._load_persisted(key, ttl=ttl)) is not None:
-            return saved
+        if not refresh:
+            with self._cache_lock:
+                if key in self._cache:
+                    if ttl is None:
+                        return self._cache[key]
+                    ts, value = self._cache[key]
+                    if time.monotonic() - ts < ttl:
+                        return value
+            if persist_ttl is not None and (saved := self._load_persisted(key, ttl=ttl)) is not None:
+                return saved
         value = loader()
         with self._cache_lock:
             self._cache[key] = (time.monotonic(), value) if ttl is not None else value
@@ -188,7 +222,10 @@ class OutlookWebSession(PageSession):
             self._save_persisted("me", me_val, _PROFILE_META_TTL)
 
     def _is_ready(self, state: dict[str, Any]) -> bool:
-        return bool(state.get("me")) and OUTLOOK_AUD in (state.get("bearers") or {})
+        ready = bool(state.get("me")) and OUTLOOK_AUD in (state.get("bearers") or {})
+        if ready:
+            self._sync_account(state)
+        return ready
 
     def _api_error(self, message: str, status: int) -> M365Error:
         return OutlookApiError(message, status)
@@ -412,7 +449,7 @@ class OutlookWebSession(PageSession):
 
         return self._cached("me", load, persist_ttl=_PROFILE_META_TTL)
 
-    def folders(self, mailbox: str | None = None) -> list[dict[str, Any]]:
+    def folders(self, mailbox: str | None = None, *, refresh: bool = False) -> list[dict[str, Any]]:
         """Mail folders of a mailbox with their path ('Inbox/Alerts'), cached for 10 minutes."""
 
         def load() -> list[dict[str, Any]]:
@@ -447,7 +484,9 @@ class OutlookWebSession(PageSession):
                 frontier = next_frontier
             return found
 
-        return self._cached(f"folders|{mailbox or ''}", load, ttl=_FOLDER_TTL, persist_ttl=_FOLDER_TTL)
+        return self._cached(
+            f"folders|{mailbox or ''}", load, ttl=_FOLDER_TTL, persist_ttl=_FOLDER_TTL, refresh=refresh
+        )
 
     def shared_mailboxes(self) -> list[tuple[str, str]]:
         """(display name, address) of the other mailboxes added to Outlook on the web, cached."""

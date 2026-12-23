@@ -965,7 +965,9 @@ def test_teams_adaptive_page_size_and_digest_batching(tmp_path: Path) -> None:
             seen_single.append(path)
             return {"conversations": [conv]} if "/conversations?" in path else {}
 
-        def request_many(self, service: str, paths: list[str], *, auth=("skype",)) -> list[Any]:
+        def request_many(
+            self, service: str, paths: list[str], *, auth=("skype",), return_errors: bool = False
+        ) -> list[Any]:
             seen_many.append(paths)
             return [{"conversations": [conv]}, {"messages": []}]
 
@@ -983,6 +985,26 @@ def test_teams_adaptive_page_size_and_digest_batching(tmp_path: Path) -> None:
         svc2.digest(limit=5)
         assert len(seen_many) == 1
         assert "pageSize=500" in seen_many[0][0] and "48:mentions" in seen_many[0][1]
+
+        class _FailMentions(_Session):
+            def request_many(
+                self, service: str, paths: list[str], *, auth=("skype",), return_errors: bool = False
+            ) -> list[Any]:
+                unread_conv = {
+                    **conv,
+                    "properties": {"consumptionhorizon": "100;100;100"},
+                    "lastMessage": {
+                        "id": "200",
+                        "from": OTHER,
+                        "originalarrivaltime": "2026-12-22T12:00:00Z",
+                    },
+                }
+                return [{"conversations": [unread_conv]}, NotFoundError("no mentions")]
+
+        svc3 = _service_with(_FailMentions())
+        svc3._refs, svc3._store = svc._refs, svc._store
+        dig = svc3.digest(limit=5)
+        assert len(dig.unread) == 1 and dig.mentions == []
     finally:
         svc._refs.close()
         svc._store.close()
@@ -1019,7 +1041,9 @@ def test_teams_chat_with_email_skips_listing_all_chats_and_reply_batches(tmp_pat
                 return {"id": direct_id, "threadProperties": {"productThreadType": "OneToOneChat"}}
             raise AssertionError(f"Should not list all conversations: {path}")
 
-        def request_many(self, service: str, paths: list[str], *, auth=("skype",)) -> list[Any]:
+        def request_many(
+            self, service: str, paths: list[str], *, auth=("skype",), return_errors: bool = False
+        ) -> list[Any]:
             many_paths.append(paths)
             return [
                 {"id": direct_id, "threadProperties": {"productThreadType": "OneToOneChat"}},
