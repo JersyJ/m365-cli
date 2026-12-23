@@ -7,10 +7,10 @@ import pytest
 from m365_cli.core.context import AppContext
 from m365_cli.core.doctext import extract_text
 from m365_cli.core.errors import InvalidInputError, NotFoundError
-from m365_cli.features.calendar.api import calendar_api
-from m365_cli.features.mail.api import mail_api
+from m365_cli.features.calendar.service import CalendarService
 from m365_cli.features.mail.models import MailQuery
 from m365_cli.features.mail.rules import normalize_subject, pick_attachment
+from m365_cli.features.mail.service import MailService
 from tests.test_mcp_server import call
 
 TOMORROW = (datetime(2026, 11, 10), datetime(2026, 11, 11))
@@ -32,7 +32,7 @@ def test_pick_attachment_by_index_name_or_part() -> None:
 
 
 def test_digest_groups_by_sender(fake_ctx: AppContext) -> None:
-    groups = mail_api(fake_ctx).digest(MailQuery(since=datetime(2026, 11, 8)))
+    groups = MailService(fake_ctx).digest(MailQuery(since=datetime(2026, 11, 8)))
     renovate = next(g for g in groups if g.sender == "renovate[bot]")
     assert (renovate.count, renovate.unread) == (3, 3)
     assert renovate.newest_ref.startswith("m:")
@@ -56,13 +56,13 @@ def test_update_needs_exactly_one_target(fake_ctx: AppContext) -> None:
 
 
 def test_find_all_folders_shows_folder(fake_ctx: AppContext) -> None:
-    page = mail_api(fake_ctx).find(MailQuery(folder="all", subject="poison queue"))
+    page = MailService(fake_ctx).find(MailQuery(folder="all", subject="poison queue"))
     assert [m.folder for m in page.items] == ["Inbox/Alerts"]
     assert "[Inbox/Alerts]" in call(fake_ctx, "mail_find", folder="all", subject="poison")
 
 
 def test_thread_and_waiting(fake_ctx: AppContext) -> None:
-    mail = mail_api(fake_ctx)
+    mail = MailService(fake_ctx)
     sizing = mail.find(MailQuery(folder="sent", subject="runner sizing")).items[0]
     thread = mail.thread(sizing.ref)
     assert [m.subject for m in thread] == ["GitLab runner sizing", "RE: GitLab runner sizing"]
@@ -73,7 +73,7 @@ def test_thread_and_waiting(fake_ctx: AppContext) -> None:
 
 
 def test_attachment_text_and_scheduled_send(fake_ctx: AppContext) -> None:
-    mail = mail_api(fake_ctx)
+    mail = MailService(fake_ctx)
     invoice = mail.find(MailQuery(sender="billing")).items[0]
     text = mail.attachment_text(invoice.ref, "1")
     assert "IBAN: CZ65" in text.text and text.name == "invoice-2026-114.pdf"
@@ -85,7 +85,7 @@ def test_attachment_text_and_scheduled_send(fake_ctx: AppContext) -> None:
 
 
 def test_calendar_update_keeps_duration_and_needs_send(fake_ctx: AppContext) -> None:
-    cal = calendar_api(fake_ctx)
+    cal = CalendarService(fake_ctx)
     budget = next(e for e in cal.find(*TOMORROW).items if e.subject == "Budget planning")
     moved = cal.update(budget.ref, start=datetime(2026, 11, 10, 16), add_required=["Jana"])
     assert (moved.start.hour, moved.end.hour) == (16, 17) and moved.is_update

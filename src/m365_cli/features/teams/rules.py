@@ -196,21 +196,25 @@ def is_system(message: dict[str, Any]) -> bool:
     return kind.startswith(_SYSTEM_PREFIXES) or (kind not in MESSAGE_TYPES and kind != "")
 
 
+def _json_list(properties: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    raw = properties.get(key)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else []
+        except ValueError:
+            raw = []
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
 def reactions_of(properties: dict[str, Any]) -> dict[str, int]:
     """Reaction counts from `properties.emotions`.
 
     Teams sends `emotions` either as a JSON string or as a list. The 'follow' entry is a thread
     subscription, not a reaction; entries without users are reactions that were removed.
     """
-    raw = properties.get("emotions")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw) if raw.strip() else []
-        except ValueError:
-            raw = []
     counts: dict[str, int] = {}
-    for item in raw if isinstance(raw, list) else []:
-        if not isinstance(item, dict) or item.get("key") in (None, "", "follow"):
+    for item in _json_list(properties, "emotions"):
+        if item.get("key") in (None, "", "follow"):
             continue
         users = item.get("users") or []
         if users:
@@ -220,17 +224,9 @@ def reactions_of(properties: dict[str, Any]) -> dict[str, int]:
 
 def files_of(properties: dict[str, Any]) -> list[str]:
     """Names of the files attached to a message (`properties.files`, a JSON string)."""
-    raw = properties.get("files")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw) if raw.strip() else []
-        except ValueError:
-            raw = []
-    names = []
-    for item in raw if isinstance(raw, list) else []:
-        if isinstance(item, dict):
-            names.append(str(item.get("fileName") or item.get("title") or "file"))
-    return names
+    return [
+        str(item.get("fileName") or item.get("title") or "file") for item in _json_list(properties, "files")
+    ]
 
 
 class _TextParser(HTMLParser):
@@ -326,7 +322,8 @@ def html_to_text(content: str) -> tuple[str, list[str], str, list[str]]:
     parser = _TextParser()
     parser.feed(content or "")
     parser.close()
-    text = re.sub(r"[ \t\xa0]+", " ", "".join(parser.parts))
+    text = "".join(parser.parts).replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t\xa0]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     quote = ""
@@ -787,21 +784,13 @@ def sender_name(value: Any) -> str:
 
 def file_entries(properties: dict[str, Any]) -> list[dict[str, str]]:
     """Shareable files on a message (`properties.files`): name, type and SharePoint URL."""
-    raw = properties.get("files")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw) if raw.strip() else []
-        except ValueError:
-            raw = []
-    out: list[dict[str, str]] = []
-    for item in raw if isinstance(raw, list) else []:
-        if isinstance(item, dict) and item.get("objectUrl"):
-            out.append(
-                {
-                    "name": str(item.get("fileName") or item.get("title") or "file"),
-                    "type": str(item.get("fileType") or ""),
-                    "url": str(item["objectUrl"]),
-                    "base": str(item.get("baseUrl") or ""),
-                }
-            )
-    return out
+    return [
+        {
+            "name": str(item.get("fileName") or item.get("title") or "file"),
+            "type": str(item.get("fileType") or ""),
+            "url": str(item["objectUrl"]),
+            "base": str(item.get("baseUrl") or ""),
+        }
+        for item in _json_list(properties, "files")
+        if item.get("objectUrl")
+    ]

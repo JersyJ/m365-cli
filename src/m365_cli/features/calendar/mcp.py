@@ -10,16 +10,9 @@ from m365_cli.core.feature import ContextProvider
 from m365_cli.core.mcp_support import DESTRUCTIVE, LOCAL_WRITE, READ_ONLY, SEND_META, SENDS, tool_errors
 from m365_cli.core.timeutil import WHEN_FORMATS, parse_when
 from m365_cli.features.calendar import render
-from m365_cli.features.calendar.api import CalendarApi, calendar_api
 from m365_cli.features.calendar.cli import period_end
 from m365_cli.features.calendar.models import Repeat, Response
-
-INSTRUCTIONS = (
-    f"Calendar: event refs look like e:GONY74V. Times accept {WHEN_FORMATS}. "
-    "cal_draft and cal_update save without notifying anyone; cal_send, cal_respond and cal_cancel notify "
-    "other people, "
-    "so call them only after explicit user approval."
-)
+from m365_cli.features.calendar.service import CalendarService
 
 When = Annotated[str, Field(description=f"Date/time, e.g. {WHEN_FORMATS}.")]
 EventRef = Annotated[str, Field(description="Event ref from cal_find, e.g. 'e:GONY74V'.")]
@@ -29,8 +22,8 @@ People = Annotated[list[str] | None, Field(description="Names or emails, e.g. ['
 def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
     """Register the calendar tools."""
 
-    def api() -> CalendarApi:
-        return calendar_api(get_ctx())
+    def api() -> CalendarService:
+        return CalendarService(get_ctx())
 
     @server.tool(title="Find calendar items", annotations=READ_ONLY, structured_output=False)
     @tool_errors

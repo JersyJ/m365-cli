@@ -1,13 +1,31 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from m365_cli.core.errors import InvalidInputError
 
 _REL = re.compile(r"^([+-]?)(\d+)\s*([mhdw])$")
 _UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
-_WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+_WEEKDAYS = {
+    "mon": 0,
+    "monday": 0,
+    "tue": 1,
+    "tues": 1,
+    "tuesday": 1,
+    "wed": 2,
+    "wednesday": 2,
+    "thu": 3,
+    "thur": 3,
+    "thurs": 3,
+    "thursday": 3,
+    "fri": 4,
+    "friday": 4,
+    "sat": 5,
+    "saturday": 5,
+    "sun": 6,
+    "sunday": 6,
+}
 _CLOCK = re.compile(r"^(\d{1,2})(?::(\d{2}))?$")
 
 
@@ -25,7 +43,7 @@ WHEN_FORMATS = (
 def now() -> datetime:
     """Current local time without microseconds (or the fixed clock, see `use_clock`).
 
-    All datetimes inside the app are naive local time, which is what Outlook's object model uses.
+    All datetimes inside the app are naive local time.
     """
     return _Clock.fixed or datetime.now().replace(microsecond=0)
 
@@ -38,31 +56,6 @@ def use_clock(value: datetime | None) -> None:
     _Clock.fixed = value
 
 
-def from_com(value: datetime | None) -> datetime | None:
-    """pywin32 labels Outlook times as UTC although they are local wall-clock times: drop the label.
-
-    Outlook uses 4501-01-01 as "no date"; that becomes None.
-    """
-    if value is None:
-        return None
-    naive = value.replace(tzinfo=None)
-    return None if naive.year >= 4500 else naive
-
-
-def to_com(value: datetime) -> datetime:
-    """Prepare a naive local datetime for COM.
-
-    pywin32 converts naive datetimes from local time to UTC before passing them on, but Outlook
-    expects local wall-clock time. Labelling the value as UTC makes pywin32 pass it through unchanged.
-    """
-    return value.replace(tzinfo=UTC)
-
-
-def to_dasl_utc(value: datetime) -> str:
-    """Format a naive local datetime for a DASL (@SQL=) filter, which compares in UTC."""
-    return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M")
-
-
 def _parse_day(token: str, today: date) -> date | None:
     t = token.lower()
     if t == "today":
@@ -71,8 +64,8 @@ def _parse_day(token: str, today: date) -> date | None:
         return today + timedelta(days=1)
     if t == "yesterday":
         return today - timedelta(days=1)
-    if t[:3] in _WEEKDAYS and t.isalpha():
-        delta = (_WEEKDAYS.index(t[:3]) - today.weekday()) % 7 or 7
+    if (weekday := _WEEKDAYS.get(t)) is not None:
+        delta = (weekday - today.weekday()) % 7 or 7
         return today + timedelta(days=delta)
     try:
         return date.fromisoformat(token)

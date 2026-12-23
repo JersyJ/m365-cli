@@ -6,7 +6,7 @@ import typer
 
 from m365_cli.core.feature import ContextProvider
 from m365_cli.features.people import render
-from m365_cli.features.people.api import PeopleApi, people_api
+from m365_cli.features.people.service import PeopleService
 
 Query = Annotated[str, typer.Argument(help="Name or email (resolved like in Outlook's To: field).")]
 
@@ -15,8 +15,8 @@ def build_cli(get_ctx: ContextProvider) -> typer.Typer:
     """`m365 people …` commands."""
     app = typer.Typer(help="Look up colleagues and their availability / out of office.", no_args_is_help=True)
 
-    def api() -> PeopleApi:
-        return people_api(get_ctx())
+    def api() -> PeopleService:
+        return PeopleService(get_ctx())
 
     @app.command()
     def find(query: Query) -> None:

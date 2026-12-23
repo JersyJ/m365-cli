@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import concurrent.futures as cf
+import contextlib
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from m365_cli.core.errors import M365Error
@@ -15,30 +17,52 @@ _UNAVAILABLE = "{title}: unavailable ({reason})"
 def briefing(ctx: AppContext) -> str:
     """A cross-feature 'what needs me today' summary: meetings, mail and Teams.
 
-    Each section is skipped when its feature is disabled and degrades to a short note when its backend
-    is unavailable, so one failure never hides the rest.
+    Outlook (calendar + mail) and Teams run concurrently on their separate browser tabs. Each section
+    is skipped when disabled and degrades to a short note when its backend is unavailable.
     """
     disabled = set(ctx.settings.disabled_features)
     moment = now()
+    want_cal = "calendar" not in disabled
+    want_mail = "mail" not in disabled
+    want_teams = "teams" not in disabled
+
+    def outlook_sections() -> list[str]:
+        if want_cal and want_mail:
+            with contextlib.suppress(M365Error):
+                ctx.outlook_web.warm_profile()
+        out: list[str] = []
+        if want_cal:
+            out.append(_calendar(ctx, moment))
+        if want_mail:
+            out.append(_mail(ctx, moment))
+        return out
+
     sections = [f"Briefing for {fmt(moment)}"]
-    if "calendar" not in disabled:
-        sections.append(_calendar(ctx, moment))
-    if "mail" not in disabled:
-        sections.append(_mail(ctx, moment))
-    if "teams" not in disabled:
-        sections.append(_teams(ctx))
+    if (want_cal or want_mail) and want_teams:
+        if not ctx.is_fake:
+            from m365_cli.backends.outlook_web.session import OUTLOOK_URL
+            from m365_cli.backends.teams.session import TEAMS_URL
+
+            with contextlib.suppress(M365Error):
+                ctx.browser.ensure_open(OUTLOOK_URL, TEAMS_URL)
+        with cf.ThreadPoolExecutor(max_workers=2) as pool:
+            outlook_fut = pool.submit(outlook_sections)
+            teams_fut = pool.submit(_teams, ctx)
+            sections += outlook_fut.result()
+            sections.append(teams_fut.result())
+    else:
+        sections += outlook_sections()
+        if want_teams:
+            sections.append(_teams(ctx))
     return "\n\n".join(s for s in sections if s)
 
 
-def _calendar(ctx: AppContext, moment: object) -> str:
-    from datetime import datetime
+def _calendar(ctx: AppContext, moment: datetime) -> str:
+    from m365_cli.features.calendar.service import CalendarService
 
-    from m365_cli.features.calendar.api import calendar_api
-
-    assert isinstance(moment, datetime)
     start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     try:
-        page = calendar_api(ctx).find(start, start + timedelta(days=1), limit=20)
+        page = CalendarService(ctx).find(start, start + timedelta(days=1), limit=20)
     except M365Error as exc:
         return _UNAVAILABLE.format(title="Today's meetings", reason=exc)
     upcoming = [e for e in page.items if e.all_day or e.end >= moment]
@@ -49,17 +73,13 @@ def _calendar(ctx: AppContext, moment: object) -> str:
     return "\n".join(lines)
 
 
-def _mail(ctx: AppContext, moment: object) -> str:
-    from datetime import datetime
+def _mail(ctx: AppContext, moment: datetime) -> str:
+    from m365_cli.features.mail.service import MailService
 
-    from m365_cli.features.mail.api import mail_api
-    from m365_cli.features.mail.models import MailQuery
-
-    assert isinstance(moment, datetime)
     try:
-        api = mail_api(ctx)
-        groups = api.digest(MailQuery(unread_only=True, since=moment - timedelta(days=2)), max_items=200)
-        waiting = api.waiting(days=3, limit=5)
+        groups, waiting = MailService(ctx).briefing(
+            since=moment - timedelta(days=2), max_items=200, waiting_days=3, waiting_limit=5
+        )
     except M365Error as exc:
         return _UNAVAILABLE.format(title="Mail", reason=exc)
     total = sum(g.count for g in groups)
@@ -73,10 +93,10 @@ def _mail(ctx: AppContext, moment: object) -> str:
 
 def _teams(ctx: AppContext) -> str:
     from m365_cli.features.teams import render
-    from m365_cli.features.teams.api import teams_api
+    from m365_cli.features.teams.service import TeamsService
 
     try:
-        digest = teams_api(ctx).digest(unread_only=True, limit=10)
+        digest = TeamsService(ctx).digest(unread_only=True, limit=10)
     except M365Error as exc:
         return _UNAVAILABLE.format(title="Teams", reason=exc)
     if not digest.mentions and not digest.unread:

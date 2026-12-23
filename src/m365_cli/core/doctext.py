@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import logging
 import re
+import tempfile
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
-from pypdf import PdfReader
-from pypdf.errors import PdfReadError
-
 from m365_cli.core.errors import InvalidInputError
+from m365_cli.core.paths import safe_file_name
+from m365_cli.core.text import clean_body, truncate
 
 TEXT_SUFFIXES = frozenset(
     {".txt", ".csv", ".md", ".json", ".xml", ".log", ".yaml", ".yml", ".html", ".htm", ".ics"}
@@ -21,8 +21,6 @@ _DRAWING_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _SLIDE_NUMBER = re.compile(r"ppt/slides/slide(\d+)\.xml$")
 
-logging.getLogger("pypdf").setLevel(logging.ERROR)
-
 
 def extract_text(path: Path) -> str:
     """Plain text of a PDF, DOCX, PPTX, XLSX or text file.
@@ -31,9 +29,16 @@ def extract_text(path: Path) -> str:
         InvalidInputError: The file type is not supported or the file cannot be read.
     """
     suffix = path.suffix.lower()
-    try:
-        if suffix == ".pdf":
+    if suffix == ".pdf":
+        from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
+
+        logging.getLogger("pypdf").setLevel(logging.ERROR)
+        try:
             return "\n\n".join((page.extract_text() or "").strip() for page in PdfReader(path).pages).strip()
+        except (PdfReadError, OSError) as exc:
+            raise InvalidInputError(f"Cannot read {path.name}: {exc}") from exc
+    try:
         if suffix == ".docx":
             return _docx(path)
         if suffix == ".pptx":
@@ -42,9 +47,17 @@ def extract_text(path: Path) -> str:
             return _xlsx(path)
         if suffix in TEXT_SUFFIXES:
             return path.read_bytes().decode("utf-8", errors="replace")
-    except (PdfReadError, zipfile.BadZipFile, ElementTree.ParseError, KeyError, OSError) as exc:
+    except (zipfile.BadZipFile, ElementTree.ParseError, KeyError, OSError) as exc:
         raise InvalidInputError(f"Cannot read {path.name}: {exc}") from exc
     raise InvalidInputError(f"Cannot read text from {path.name}; supported are {SUPPORTED}.")
+
+
+def extract_bytes(name: str, data: bytes, max_chars: int) -> tuple[str, bool]:
+    """Extract, clean and truncate text from in-memory file bytes; returns (text, truncated)."""
+    with tempfile.TemporaryDirectory(prefix="m365-doc-") as tmp:
+        path = Path(tmp) / safe_file_name(name)
+        path.write_bytes(data)
+        return truncate(clean_body(extract_text(path)), max_chars)
 
 
 def _xml(archive: zipfile.ZipFile, member: str) -> ElementTree.Element:

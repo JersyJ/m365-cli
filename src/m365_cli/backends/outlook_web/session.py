@@ -1,23 +1,23 @@
 from __future__ import annotations
 
-import base64
 import json
 import re
+import threading
 import time
 import urllib.parse
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any, ClassVar
 
-from m365_cli.backends.browser.session import PageSession, retry_wait
+from m365_cli.backends.browser.session import PageSession
 from m365_cli.core.errors import BackendUnavailableError, InvalidInputError, M365Error, NotFoundError
 
 OUTLOOK_URL = "https://outlook.cloud.microsoft/mail/"
 OUTLOOK_HOSTS = ("outlook.cloud.microsoft", "outlook.office.com", "outlook.office365.com")
 OUTLOOK_AUD = "https://outlook.office.com"
 REST = "/api/beta"
-_MAX_RETRIES = 3
 _FOLDER_TTL = 600
-_UPLOAD_CHUNK = 10 * 320 * 1024
+_PROFILE_META_TTL = 6 * 3600
 _WALL_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 
 
@@ -73,6 +73,22 @@ def quote(value: str) -> str:
     return value.replace("'", "''")
 
 
+def person_addresses(person: dict[str, Any]) -> list[str]:
+    """Email addresses on an Outlook people record."""
+    return [str(e["Address"]) for e in person.get("EmailAddresses") or [] if e.get("Address")]
+
+
+def recipient_name(recipient: dict[str, Any] | None) -> str:
+    """Display name (or email fallback) of an Outlook recipient/attendee object."""
+    address = (recipient or {}).get("EmailAddress") or {}
+    return str(address.get("Name") or address.get("Address") or "")
+
+
+def recipient_address(recipient: dict[str, Any] | None) -> str:
+    """Email address of an Outlook recipient/attendee object."""
+    return str(((recipient or {}).get("EmailAddress") or {}).get("Address") or "")
+
+
 class OutlookWebSession(PageSession):
     """Calls the Outlook REST API (/api/beta) and Outlook on the web's service.svc from inside its tab.
 
@@ -85,13 +101,111 @@ class OutlookWebSession(PageSession):
     hosts: ClassVar[tuple[str, ...]] = OUTLOOK_HOSTS
     auth_error: ClassVar[type[BackendUnavailableError]] = OutlookAuthError
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, meta: Any = None, **kwargs: Any) -> None:
         """Remember the browser settings; nothing starts before the first call."""
         super().__init__(*args, **kwargs)
         self._cache: dict[str, Any] = {}
+        self._cache_lock = threading.Lock()
+        self._meta = meta
+
+    def _meta_key(self, key: str) -> str:
+        return f"outlook:{self.browser.config.profile_dir}:{key}"
+
+    def _load_persisted(self, key: str, *, ttl: float | None = None) -> Any:
+        if self._meta is None:
+            return None
+        val = self._meta.get_meta(self._meta_key(key))
+        if val is not None:
+            parsed = tuple(val) if key == "me" and isinstance(val, list) else val
+            with self._cache_lock:
+                self._cache[key] = (time.monotonic(), parsed) if ttl is not None else parsed
+            return parsed
+        return None
+
+    def _save_persisted(self, key: str, value: Any, ttl: float) -> None:
+        if self._meta is not None:
+            self._meta.set_meta(self._meta_key(key), value, ttl=ttl)
+
+    def _cached[T](
+        self,
+        key: str,
+        loader: Callable[[], T],
+        *,
+        ttl: float | None = None,
+        persist_ttl: float | None = None,
+    ) -> T:
+        with self._cache_lock:
+            if key in self._cache:
+                if ttl is None:
+                    return self._cache[key]
+                ts, value = self._cache[key]
+                if time.monotonic() - ts < ttl:
+                    return value
+        if persist_ttl is not None and (saved := self._load_persisted(key, ttl=ttl)) is not None:
+            return saved
+        value = loader()
+        with self._cache_lock:
+            self._cache[key] = (time.monotonic(), value) if ttl is not None else value
+        if persist_ttl is not None:
+            self._save_persisted(key, value, persist_ttl)
+        return value
+
+    def warm_profile(self) -> None:
+        """Fetch uncached timezone and primary mailbox identity together in one batched call."""
+        with self._cache_lock:
+            need_tz = "tz" not in self._cache
+            need_me = "me" not in self._cache
+        if need_tz and self._load_persisted("tz") is not None:
+            need_tz = False
+        if need_me and self._load_persisted("me") is not None:
+            need_me = False
+        calls: list[tuple[str, str, Any, str | None]] = []
+        if need_tz:
+            calls.append(("/mailboxsettings?$select=TimeZone", "GET", None, None))
+        if need_me:
+            calls.append(("", "GET", None, None))
+        if not calls:
+            return
+        replies = self.rest_many(calls)
+        idx = 0
+        tz_val: str | None = None
+        me_val: tuple[str, str] | None = None
+        with self._cache_lock:
+            if need_tz:
+                tz_val = str((replies[idx] or {}).get("TimeZone") or "UTC")
+                self._cache["tz"] = tz_val
+                idx += 1
+            if need_me:
+                reply = replies[idx] or {}
+                me_val = (
+                    str(reply.get("DisplayName") or ""),
+                    str(reply.get("EmailAddress") or "").lower(),
+                )
+                self._cache["me"] = me_val
+        if tz_val is not None:
+            self._save_persisted("tz", tz_val, _PROFILE_META_TTL)
+        if me_val is not None:
+            self._save_persisted("me", me_val, _PROFILE_META_TTL)
 
     def _is_ready(self, state: dict[str, Any]) -> bool:
         return bool(state.get("me")) and OUTLOOK_AUD in (state.get("bearers") or {})
+
+    def _api_error(self, message: str, status: int) -> M365Error:
+        return OutlookApiError(message, status)
+
+    def _error_detail(self, text: str) -> str:
+        return _error_text(text)
+
+    def _http_error(self, status: int, text: str, method: str, path: str) -> M365Error:
+        if status == 400:
+            where = f"{method} {path.split('?', 1)[0]}"
+            return InvalidInputError(f"Outlook rejected {where}: {_error_text(text)}")
+        if status == 404:
+            where = f"{method} {path.split('?', 1)[0]}"
+            return NotFoundError(
+                f"Outlook item not found ({_error_text(text) or where}); list again to get current refs."
+            )
+        return super()._http_error(status, text, method, path)
 
     def request(
         self,
@@ -105,51 +219,29 @@ class OutlookWebSession(PageSession):
         token: bool = True,
         service: str = "self",
     ) -> Any:
-        """Call a path on the Outlook origin with the Outlook token; parsed JSON (or bytes with `binary`).
+        """Call a path on the Outlook origin with the Outlook token; parsed JSON (or bytes with `binary`)."""
+        return self._send(
+            service=service,
+            path=path,
+            method=method,
+            body=body,
+            auth=[OUTLOOK_AUD] if token else [],
+            headers=headers,
+            binary=binary,
+            raw=raw,
+        )
 
-        `raw` sends bytes as the body. Without `token` no Authorization header is sent (for URLs that
-        carry their own token). `service` is "self" (the tab's origin) or an https:// origin.
-
-        429 answers are retried with the server's Retry-After; one 401 reloads Outlook to renew the token.
-
-        Raises:
-            OutlookAuthError: Unauthorized or forbidden.
-            NotFoundError: 404.
-            OutlookApiError: Any other unexpected status.
-        """
-        payload: dict[str, Any] = {
-            "service": service,
-            "path": path,
-            "method": method,
-            "body": body,
-            "auth": [OUTLOOK_AUD] if token else [],
-            "headers": headers or {},
-            "binary": binary,
-        }
-        if raw is not None:
-            payload["bodyBase64"] = base64.b64encode(raw).decode()
-        renewed = False
-        for attempt in range(_MAX_RETRIES + 1):
-            reply = self._call(payload)
-            status = int(reply.get("status") or 0)
-            if status == 0:
-                error = str(reply.get("error", "no answer"))
-                if error.startswith("no-token") and not renewed:
-                    self._renew()
-                    renewed = True
-                    continue
-                raise BackendUnavailableError(f"Outlook request failed: {error}")
-            if status == 401 and not renewed:
-                self._renew()
-                renewed = True
-                continue
-            if status == 429 and attempt < _MAX_RETRIES:
-                time.sleep(retry_wait(reply.get("retryAfter"), attempt))
-                continue
-            if binary and 200 <= status < 300:
-                return base64.b64decode(str(reply.get("base64") or ""))
-            return _result(status, str(reply.get("body") or ""), method, path)
-        raise OutlookApiError("Outlook is rate-limiting requests (429). Wait a minute, then retry.", 429)
+    @staticmethod
+    def _rest_headers(*, mailbox: str | None, timezone: str | None, text: bool) -> dict[str, str]:
+        prefer = [
+            'IdType="ImmutableId"',
+            f'outlook.timezone="{timezone or "UTC"}"',
+            f'outlook.body-content-type="{"text" if text else "html"}"',
+        ]
+        headers = {"Prefer": ", ".join(prefer)}
+        if mailbox:
+            headers["X-AnchorMailbox"] = f"SMTP:{mailbox}"
+        return headers
 
     def rest(
         self,
@@ -162,63 +254,86 @@ class OutlookWebSession(PageSession):
         text: bool = False,
         binary: bool = False,
     ) -> Any:
-        """Outlook REST call; `path` follows /me (or /users/{mailbox} for another mailbox).
+        """Outlook REST call; `path` follows /me (or /users/{mailbox} for another mailbox)."""
+        return self.request(
+            **self._rest_spec(
+                path, method=method, body=body, mailbox=mailbox, timezone=timezone, text=text, binary=binary
+            )
+        )
 
-        Times in the answer use `timezone` (default UTC); bodies are HTML unless `text`.
-        """
-        who = f"/users/{urllib.parse.quote(mailbox)}" if mailbox else "/me"
-        prefer = [
-            'IdType="ImmutableId"',
-            f'outlook.timezone="{timezone or "UTC"}"',
-            f'outlook.body-content-type="{"text" if text else "html"}"',
+    def rest_many(
+        self,
+        calls: Sequence[tuple[str, str, Any, str | None]],
+        *,
+        timezone: str | None = None,
+        text: bool = False,
+    ) -> list[Any]:
+        """Run Outlook REST calls concurrently inside the tab: (path, method, body, mailbox)."""
+        specs = [
+            {
+                "service": "self",
+                "auth": [OUTLOOK_AUD],
+                **self._rest_spec(
+                    path, method=method, body=body, mailbox=mailbox, timezone=timezone, text=text
+                ),
+            }
+            for path, method, body, mailbox in calls
         ]
-        headers = {"Prefer": ", ".join(prefer)}
-        if mailbox:
-            headers["X-AnchorMailbox"] = f"SMTP:{mailbox}"
+        return self._send_many(specs)
+
+    def _rest_spec(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        body: Any = None,
+        mailbox: str | None = None,
+        timezone: str | None = None,
+        text: bool = False,
+        binary: bool = False,
+    ) -> dict[str, Any]:
+        who = f"/users/{urllib.parse.quote(mailbox)}" if mailbox else "/me"
+        headers = self._rest_headers(mailbox=mailbox, timezone=timezone, text=text)
         if body is not None:
             headers["Content-Type"] = "application/json"
-        return self.request(f"{REST}{who}{path}", method=method, body=body, headers=headers, binary=binary)
+        return {
+            "path": f"{REST}{who}{path}",
+            "method": method,
+            "body": body,
+            "headers": headers,
+            "binary": binary,
+        }
 
     def upload(self, upload_url: str, data: bytes) -> None:
         """Upload bytes to an upload session in chunks (the URL carries its own token)."""
         parts = urllib.parse.urlsplit(upload_url)
         service = "self" if parts.hostname in OUTLOOK_HOSTS else f"https://{parts.hostname}"
-        for start in range(0, len(data), _UPLOAD_CHUNK):
-            chunk = data[start : start + _UPLOAD_CHUNK]
-            self.request(
-                f"{parts.path}?{parts.query}",
-                method="PUT",
-                raw=chunk,
-                headers={"Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{len(data)}"},
-                token=False,
-                service=service,
-            )
+        self._upload_chunks(upload_url, data, service=service)
 
     def rest_pages(
         self, path: str, *, max_items: int, mailbox: str | None = None, **kwargs: Any
-    ) -> list[dict]:
-        """Items of a listing, following the server's next links until `max_items`."""
-        items: list[dict] = []
+    ) -> Iterator[dict[str, Any]]:
+        """Yield items of a listing lazily, following `@odata.nextLink` up to `max_items`."""
+        yielded = 0
+        headers = self._rest_headers(
+            mailbox=mailbox, timezone=kwargs.get("timezone"), text=bool(kwargs.get("text"))
+        )
         page = self.rest(path, mailbox=mailbox, **kwargs) or {}
         while True:
-            items += page.get("value", [])
+            for item in page.get("value", []):
+                yield item
+                yielded += 1
+                if yielded >= max_items:
+                    return
             link = page.get("@odata.nextLink")
-            if not link or len(items) >= max_items:
-                return items[:max_items]
+            if not link:
+                return
             parts = urllib.parse.urlsplit(link)
-            headers = {
-                "Prefer": f'IdType="ImmutableId", outlook.timezone="{kwargs.get("timezone") or "UTC"}"'
-            }
-            if mailbox:
-                headers["X-AnchorMailbox"] = f"SMTP:{mailbox}"
-            page = self.request(f"{parts.path}?{parts.query}", headers=headers) or {}
+            next_path = f"{parts.path}?{parts.query}" if parts.query else parts.path
+            page = self.request(next_path, headers=headers) or {}
 
     def svc(self, action: str, body: dict[str, Any], *, mailbox: str | None = None) -> dict[str, Any]:
-        """Run one Outlook on the web service.svc action; returns its first response message.
-
-        Raises:
-            OutlookApiError: The action failed.
-        """
+        """Run one Outlook on the web service.svc action; returns its first response message."""
         request = {
             "__type": f"{action}JsonRequest:#Exchange",
             "Header": {
@@ -270,56 +385,76 @@ class OutlookWebSession(PageSession):
 
     def user_options(self) -> dict[str, Any]:
         """Outlook on the web user options (compose font and more), cached."""
-        if "options" not in self._cache:
-            reply = self.svc_raw("GetOwaUserConfiguration", {}) or {}
-            self._cache["options"] = reply.get("UserOptions") or {}
-        return self._cache["options"]
+        return self._cached(
+            "options",
+            lambda: (self.svc_raw("GetOwaUserConfiguration", {}) or {}).get("UserOptions") or {},
+            persist_ttl=_PROFILE_META_TTL,
+        )
+
+    def cached_setting[T](self, key: str, loader: Callable[[], T]) -> T:
+        """Cache a rarely-changing Outlook account setting in memory and for 6 hours on disk."""
+        return self._cached(key, loader, persist_ttl=_PROFILE_META_TTL)
 
     def timezone(self) -> str:
         """The mailbox time zone (Windows name, e.g. 'Central Europe Standard Time'), cached."""
-        if "tz" not in self._cache:
-            reply = self.rest("/mailboxsettings?$select=TimeZone") or {}
-            self._cache["tz"] = reply.get("TimeZone") or "UTC"
-        return self._cache["tz"]
+        return self._cached(
+            "tz",
+            lambda: (self.rest("/mailboxsettings?$select=TimeZone") or {}).get("TimeZone") or "UTC",
+            persist_ttl=_PROFILE_META_TTL,
+        )
 
     def me(self) -> tuple[str, str]:
         """(display name, primary address) of the signed-in user, cached."""
-        if "me" not in self._cache:
+
+        def load() -> tuple[str, str]:
             reply = self.rest("") or {}
-            self._cache["me"] = (
-                str(reply.get("DisplayName") or ""),
-                str(reply.get("EmailAddress") or "").lower(),
-            )
-        return self._cache["me"]
+            return str(reply.get("DisplayName") or ""), str(reply.get("EmailAddress") or "").lower()
+
+        return self._cached("me", load, persist_ttl=_PROFILE_META_TTL)
 
     def folders(self, mailbox: str | None = None) -> list[dict[str, Any]]:
-        """Mail folders of a mailbox with their path ('Inbox/Alerts'), cached for a few minutes.
+        """Mail folders of a mailbox with their path ('Inbox/Alerts'), cached for 10 minutes."""
 
-        Each entry has Id, DisplayName, WellKnownName (lower case, may be empty) and path.
-        """
-        key = f"folders|{mailbox or ''}"
-        cached = self._cache.get(key)
-        if cached and time.monotonic() - cached[0] < _FOLDER_TTL:
-            return cached[1]
-        found: list[dict[str, Any]] = []
-
-        def walk(path: str, prefix: str) -> None:
+        def load() -> list[dict[str, Any]]:
             select = "$top=250&$select=Id,DisplayName,ChildFolderCount,WellKnownName"
-            for f in self.rest_pages(f"{path}?{select}", max_items=2000, mailbox=mailbox):
-                label = f"{prefix}/{f.get('DisplayName')}" if prefix else str(f.get("DisplayName") or "")
-                found.append({**f, "WellKnownName": str(f.get("WellKnownName") or "").lower(), "path": label})
-                if f.get("ChildFolderCount"):
-                    walk(f"/mailfolders/{f['Id']}/childfolders", label)
+            found: list[dict[str, Any]] = []
+            frontier: list[tuple[str, str]] = [("/mailfolders", "")]
+            while frontier and len(found) < 2000:
+                if len(frontier) == 1:
+                    path, prefix = frontier[0]
+                    batches = [
+                        (prefix, list(self.rest_pages(f"{path}?{select}", max_items=2000, mailbox=mailbox)))
+                    ]
+                else:
+                    replies = self.rest_many([(f"{p}?{select}", "GET", None, mailbox) for p, _ in frontier])
+                    batches = []
+                    for (path, prefix), page in zip(frontier, replies, strict=True):
+                        items = list((page or {}).get("value") or [])
+                        if (page or {}).get("@odata.nextLink"):
+                            items = list(self.rest_pages(f"{path}?{select}", max_items=2000, mailbox=mailbox))
+                        batches.append((prefix, items))
+                next_frontier: list[tuple[str, str]] = []
+                for prefix, items in batches:
+                    for f in items:
+                        label = (
+                            f"{prefix}/{f.get('DisplayName')}" if prefix else str(f.get("DisplayName") or "")
+                        )
+                        found.append(
+                            {**f, "WellKnownName": str(f.get("WellKnownName") or "").lower(), "path": label}
+                        )
+                        if f.get("ChildFolderCount"):
+                            next_frontier.append((f"/mailfolders/{f['Id']}/childfolders", label))
+                frontier = next_frontier
+            return found
 
-        walk("/mailfolders", "")
-        self._cache[key] = (time.monotonic(), found)
-        return found
+        return self._cached(f"folders|{mailbox or ''}", load, ttl=_FOLDER_TTL, persist_ttl=_FOLDER_TTL)
 
     def shared_mailboxes(self) -> list[tuple[str, str]]:
         """(display name, address) of the other mailboxes added to Outlook on the web, cached."""
-        if "shared" not in self._cache:
+
+        def load() -> list[tuple[str, str]]:
             reply = self.svc_raw("GetOtherMailboxConfiguration", {}) or {}
-            self._cache["shared"] = [
+            return [
                 (
                     str(e.get("DisplayName") or e.get("PrincipalSMTPAddress")),
                     str(e["PrincipalSMTPAddress"]).lower(),
@@ -327,14 +462,11 @@ class OutlookWebSession(PageSession):
                 for e in reply.get("OtherMailboxEntries") or []
                 if e.get("PrincipalSMTPAddress")
             ]
-        return self._cache["shared"]
+
+        return self._cached("shared", load)
 
     def mailbox(self, name: str | None) -> str | None:
-        """Address of another mailbox given by address or (part of its) name; None for your own.
-
-        Raises:
-            NotFoundError: No unique mailbox with that name.
-        """
+        """Address of another mailbox given by address or (part of its) name; None for your own."""
         key = (name or "").strip().lower()
         if not key or key == self.me()[1]:
             return None
@@ -353,29 +485,60 @@ class OutlookWebSession(PageSession):
         reply = self.rest(f"/people?$search={search}&$top={top}") or {}
         return list(reply.get("value", []))
 
-    def resolve(self, value: str) -> tuple[str, str] | None:
-        """(name, address) for an address or a name that matches one person; None when not unique."""
+    @staticmethod
+    def _direct_address(value: str) -> tuple[str, str] | None:
         text = value.strip()
         m = re.match(r"^(.*?)\s*<([^<>@\s]+@[^<>\s]+)>$", text)
         if m:
             return m.group(1).strip() or m.group(2), m.group(2)
-        if "@" in text:
-            return text, text
-        people = [p for p in self.find_people(text) if _addresses(p)]
+        return (text, text) if "@" in text else None
+
+    @staticmethod
+    def _pick_person(text: str, candidates: list[dict[str, Any]]) -> tuple[str, str] | None:
+        people = [p for p in candidates if person_addresses(p)]
         exact = [p for p in people if str(p.get("DisplayName", "")).lower() == text.lower()]
-        chosen = exact if exact else people
+        chosen = exact or people
         if len(chosen) != 1:
             return None
-        return str(chosen[0].get("DisplayName") or ""), _addresses(chosen[0])[0]
+        return str(chosen[0].get("DisplayName") or ""), person_addresses(chosen[0])[0]
+
+    def resolve(self, value: str) -> tuple[str, str] | None:
+        """(name, address) for an address or a name that matches one person; None when not unique."""
+        if direct := self._direct_address(value):
+            return direct
+        text = value.strip()
+        return self._pick_person(text, self.find_people(text)) if text else None
+
+    def resolve_many(self, values: list[str]) -> list[tuple[str, str] | None]:
+        """Resolve several addresses or names, batching directory lookups in one `rest_many` call."""
+        out: list[tuple[str, str] | None] = [None] * len(values)
+        lookup: list[tuple[int, str]] = []
+        for idx, value in enumerate(values):
+            if direct := self._direct_address(value):
+                out[idx] = direct
+            elif text := value.strip():
+                lookup.append((idx, text))
+        if len(lookup) == 1:
+            idx, text = lookup[0]
+            out[idx] = self._pick_person(text, self.find_people(text))
+        elif len(lookup) > 1:
+            calls = [
+                (
+                    f"/people?$search={urllib.parse.quote(f'"{t.replace(chr(34), "")}"')}&$top=10",
+                    "GET",
+                    None,
+                    None,
+                )
+                for _, t in lookup
+            ]
+            for (idx, text), reply in zip(lookup, self.rest_many(calls), strict=True):
+                out[idx] = self._pick_person(text, list((reply or {}).get("value", [])))
+        return out
 
     def schedules(
         self, addresses: list[str], start: datetime, end: datetime, minutes: int
     ) -> list[tuple[str, str | None]]:
-        """Free/busy of people as (address, availability digits or None when not available).
-
-        One digit per `minutes` from `start` (wall-clock time in the mailbox time zone): 0 free,
-        1 tentative, 2 busy, 3 out of office, 4 working elsewhere.
-        """
+        """Free/busy of people as (address, availability digits or None when not available)."""
         zone = self.timezone()
         body = {
             "Schedules": addresses,
@@ -400,29 +563,6 @@ class OutlookWebSession(PageSession):
         reply = self.rest("/translateexchangeids", method="POST", body=body, mailbox=mailbox) or {}
         out = [str(r.get("TargetId") or "") for r in reply.get("value", [])]
         return [new or old for new, old in zip(out, ids, strict=False)] if len(out) == len(ids) else ids
-
-
-def _addresses(person: dict[str, Any]) -> list[str]:
-    return [str(e["Address"]) for e in person.get("EmailAddresses") or [] if e.get("Address")]
-
-
-def _result(status: int, text: str, method: str, path: str) -> Any:
-    if 200 <= status < 300:
-        if not text.strip():
-            return None
-        try:
-            return json.loads(text)
-        except ValueError:
-            return text
-    where = f"{method} {path.split('?', 1)[0]}"
-    detail = _error_text(text)
-    if status in (401, 403):
-        raise OutlookAuthError(f"Outlook refused {where} ({status}): {detail or 'no access'}")
-    if status == 404:
-        raise NotFoundError(f"Outlook item not found ({detail or where}); list again to get current refs.")
-    if status == 400:
-        raise InvalidInputError(f"Outlook rejected {where}: {detail}")
-    raise OutlookApiError(f"Outlook answered {status} for {where}: {detail}", status)
 
 
 def _error_text(text: str) -> str:

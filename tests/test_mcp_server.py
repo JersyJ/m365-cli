@@ -46,10 +46,10 @@ def test_tool_metadata(fake_ctx: AppContext) -> None:
     assert tools["mail_find"].input_schema["properties"]["sender"]["description"]
 
 
-def test_mcp_server_does_not_start_outlook(tmp_path: Path) -> None:
+def test_mcp_server_does_not_start_browser(tmp_path: Path) -> None:
     ctx = AppContext(Settings(data_dir=tmp_path))
     asyncio.run(build_server(ctx).list_tools())
-    assert "outlook" not in ctx.__dict__
+    assert "outlook_web" not in ctx.__dict__
     assert "teams" not in ctx.__dict__
 
 
@@ -102,29 +102,30 @@ def _handshake_response(frames: list[dict[str, Any]], init_id: int) -> dict[str,
     async def main() -> None:
         to_server_send, to_server_recv = anyio.create_memory_object_stream[SessionMessage | Exception](8)
         from_server_send, from_server_recv = anyio.create_memory_object_stream[SessionMessage](8)
-        for frame in frames:
-            message = mcp_types_mod.jsonrpc_message_adapter.validate_python(frame, by_name=False)
-            await to_server_send.send(SessionMessage(message))
-        await to_server_send.aclose()
-        async with lowlevel.lifespan(lowlevel) as state:
-            with anyio.move_on_after(5):
-                async with anyio.create_task_group() as tg:
+        async with to_server_send, to_server_recv, from_server_send, from_server_recv:
+            for frame in frames:
+                message = mcp_types_mod.jsonrpc_message_adapter.validate_python(frame, by_name=False)
+                await to_server_send.send(SessionMessage(message))
+            await to_server_send.aclose()
+            async with lowlevel.lifespan(lowlevel) as state:
+                with anyio.move_on_after(5):
+                    async with anyio.create_task_group() as tg:
 
-                    async def reader() -> None:
-                        async for message in from_server_recv:
-                            payload = json.loads(message.message.model_dump_json(by_alias=True))
-                            if payload.get("id") == init_id:
-                                result.update(payload)
-                                tg.cancel_scope.cancel()
+                        async def reader() -> None:
+                            async for message in from_server_recv:
+                                payload = json.loads(message.message.model_dump_json(by_alias=True))
+                                if payload.get("id") == init_id:
+                                    result.update(payload)
+                                    tg.cancel_scope.cancel()
 
-                    tg.start_soon(reader)
-                    await serve_loop(
-                        lowlevel,
-                        to_server_recv,
-                        from_server_send,
-                        lifespan_state=state,
-                        init_options=init_options,
-                    )
+                        tg.start_soon(reader)
+                        await serve_loop(
+                            lowlevel,
+                            to_server_recv,
+                            from_server_send,
+                            lifespan_state=state,
+                            init_options=init_options,
+                        )
 
     try:
         anyio.run(main)

@@ -8,7 +8,7 @@ from pydantic import Field
 from m365_cli.core.feature import ContextProvider
 from m365_cli.core.mcp_support import READ_ONLY, tool_errors
 from m365_cli.features.people import render
-from m365_cli.features.people.api import people_api
+from m365_cli.features.people.service import PeopleService
 
 
 def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
@@ -33,4 +33,4 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
         (for scheduling). For live status (available / busy / in a meeting / away / out of office) use
         teams_status, which is more current. An ambiguous name returns an error; use the full name or email.
         """
-        return render.person(*people_api(get_ctx()).lookup(query, availability_days=availability_days))
+        return render.person(*PeopleService(get_ctx()).lookup(query, availability_days=availability_days))

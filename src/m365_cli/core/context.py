@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from functools import cached_property
+import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from m365_cli.core.audit import AuditLog
 from m365_cli.core.config import Settings
@@ -11,17 +12,17 @@ from m365_cli.core.refs import RefStore
 from m365_cli.core.timeutil import use_clock
 
 if TYPE_CHECKING:
-    from m365_cli.backends.browser import BrowserConfig
+    from m365_cli.backends.browser import Browser, BrowserConfig
     from m365_cli.backends.fake import FakeStore
-    from m365_cli.backends.outlook import OutlookSession
     from m365_cli.backends.outlook_web import OutlookWebSession
     from m365_cli.backends.teams import TeamsSession
+    from m365_cli.features.teams.store import TeamsStore
 
 
 class AppContext:
     """Application context shared by all features: settings, ref store, send log, lazy backends.
 
-    Backends are created on first use, so a command that never touches Outlook never starts it.
+    Backends and local stores are created lazily and thread-safely on first use.
     """
 
     def __init__(self, settings: Settings | None = None) -> None:
@@ -30,8 +31,17 @@ class AppContext:
         With the fake backend, the clock is frozen at the clock of the fake data.
         """
         self.settings = settings or Settings.load()
+        self._lock = threading.RLock()
         if self.is_fake:
             use_clock(self.fake.state.clock)
+
+    def _lazy[T](self, attr: str, factory: Callable[[], T]) -> T:
+        if attr in self.__dict__:
+            return self.__dict__[attr]
+        with self._lock:
+            if attr not in self.__dict__:
+                self.__dict__[attr] = factory()
+            return self.__dict__[attr]
 
     @property
     def is_fake(self) -> bool:
@@ -39,58 +49,102 @@ class AppContext:
         return self.settings.backend == "fake"
 
     @property
-    def is_web(self) -> bool:
-        """True when mail, calendar and people use Outlook on the web instead of classic Outlook."""
-        return self.settings.backend == "web"
-
-    @cached_property
     def refs(self) -> RefStore:
         """Short-ref store."""
-        return RefStore(self.settings.data_dir / "refs.sqlite3")
+        return self._lazy("refs", lambda: RefStore(self.settings.data_dir / "refs.sqlite3"))
 
-    @cached_property
+    @property
     def audit(self) -> AuditLog:
         """Send log with the per-minute send limit."""
-        return AuditLog(
-            self.settings.data_dir / "audit.sqlite3", max_per_minute=self.settings.max_sends_per_minute
+        return self._lazy(
+            "audit",
+            lambda: AuditLog(
+                self.settings.data_dir / "audit.sqlite3", max_per_minute=self.settings.max_sends_per_minute
+            ),
         )
-
-    @cached_property
-    def outlook(self) -> OutlookSession:
-        """Classic Outlook session, started on first use."""
-        from m365_cli.backends.outlook import OutlookSession
-
-        return OutlookSession()
 
     def _browser(self) -> BrowserConfig:
-        from m365_cli.backends.browser import BrowserConfig
+        from m365_cli.backends.browser import BrowserConfig, wsl
+        from m365_cli.backends.browser.session import browser_candidates
 
         s = self.settings
-        named = s.teams_browser in ("chrome", "edge")
-        profile = "edge-teams" if s.teams_browser == "edge" else "chrome-teams"
+        named = s.browser in ("chrome", "edge")
+        executable = Path(s.browser) if s.browser and not named else None
+        browser = s.browser if named else None
+        profile = "edge-teams" if s.browser == "edge" else "chrome-teams"
+        profile_dir = s.browser_profile_dir
+        if profile_dir is None:
+            resolved = executable or next((p for p in browser_candidates(browser) if p.exists()), None)
+            if wsl.is_wsl() and wsl.is_windows_browser(resolved) and (win := wsl.windows_local_appdata()):
+                profile_dir = win / "m365-cli" / profile
+            else:
+                profile_dir = s.data_dir / profile
         return BrowserConfig(
-            port=s.teams_port,
-            profile_dir=s.teams_profile_dir or s.data_dir / profile,
-            executable=Path(s.teams_browser) if s.teams_browser and not named else None,
-            browser=s.teams_browser if named else None,
-            window=s.teams_window,
+            port=s.browser_port,
+            profile_dir=profile_dir,
+            executable=executable,
+            browser=browser,
+            window=s.browser_window,
         )
 
-    @cached_property
+    @property
+    def browser(self) -> Browser:
+        """Shared dedicated browser process used by both Outlook and Teams tabs."""
+
+        def make() -> Browser:
+            from m365_cli.backends.browser import Browser
+
+            return Browser(self._browser())
+
+        return self._lazy("browser", make)
+
+    @property
     def teams(self) -> TeamsSession:
-        """Teams session in the dedicated browser, started on first use."""
-        from m365_cli.backends.teams import TeamsSession
+        """Teams session in the dedicated browser (or fake transport), started on first use."""
 
-        return TeamsSession(self._browser())
+        def make() -> TeamsSession:
+            if self.is_fake:
+                from m365_cli.backends.fake.transport import FakeTeamsSession
 
-    @cached_property
+                return FakeTeamsSession(self.fake)
+            from m365_cli.backends.teams import TeamsSession
+
+            return TeamsSession(self.browser)
+
+        return self._lazy("teams", make)
+
+    @property
+    def teams_store(self) -> TeamsStore:
+        """SQLite store for local Teams drafts and cached profile/chat names."""
+
+        def make() -> TeamsStore:
+            path = self.settings.data_dir / "teams.sqlite3"
+            if self.is_fake:
+                from m365_cli.backends.fake.transport import FakeTeamsStore
+
+                return FakeTeamsStore(path, self.fake)
+            from m365_cli.features.teams.store import TeamsStore
+
+            return TeamsStore(path)
+
+        return self._lazy("teams_store", make)
+
+    @property
     def outlook_web(self) -> OutlookWebSession:
-        """Outlook on the web session, a second tab of the dedicated browser, started on first use."""
-        from m365_cli.backends.outlook_web import OutlookWebSession
+        """Outlook on the web session (or fake transport), started on first use."""
 
-        return OutlookWebSession(self._browser())
+        def make() -> OutlookWebSession:
+            if self.is_fake:
+                from m365_cli.backends.fake.transport import FakeOutlookWebSession
 
-    @cached_property
+                return FakeOutlookWebSession(self.fake)
+            from m365_cli.backends.outlook_web import OutlookWebSession
+
+            return OutlookWebSession(self.browser, meta=self.refs)
+
+        return self._lazy("outlook_web", make)
+
+    @property
     def fake(self) -> FakeStore:
         """Fake backend store.
 
@@ -99,17 +153,23 @@ class AppContext:
         """
         if not self.is_fake:
             raise InvalidInputError("The fake backend is not active (set backend = 'fake').")
-        from m365_cli.backends.fake import FakeStore
 
-        return FakeStore(self.settings.fake_state or self.settings.data_dir / "fake-state.json")
+        def make() -> FakeStore:
+            from m365_cli.backends.fake import FakeStore
+
+            return FakeStore(self.settings.fake_state or self.settings.data_dir / "fake-state.json")
+
+        return self._lazy("fake", make)
 
     def close(self) -> None:
-        """Stop running backends and restore the real clock."""
-        if "outlook" in self.__dict__:
-            self.outlook.close()
-        if "teams" in self.__dict__:
-            self.teams.close()
-        if "outlook_web" in self.__dict__:
-            self.outlook_web.close()
+        """Stop running backends, close local stores, and restore the real clock."""
+        with self._lock:
+            to_close: list[Any] = [
+                self.__dict__[attr]
+                for attr in ("teams", "outlook_web", "refs", "audit", "teams_store")
+                if attr in self.__dict__
+            ]
+        for resource in to_close:
+            resource.close()
         if self.is_fake:
             use_clock(None)

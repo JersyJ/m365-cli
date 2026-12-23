@@ -1,13 +1,14 @@
 """Calendar feature: events, invitations (draft/send/update/cancel), responses, common free time."""
 
-from m365_cli.core.feature import Feature
-from m365_cli.features.calendar.cli import build_cli
-from m365_cli.features.calendar.mcp import INSTRUCTIONS, register_mcp
+from m365_cli.core.feature import lazy_feature
+from m365_cli.core.timeutil import WHEN_FORMATS
 
-FEATURE = Feature(
+FEATURE = lazy_feature(
     name="calendar",
     help="Events, invitations, responses and free time.",
-    build_cli=build_cli,
-    register_mcp=register_mcp,
-    instructions=INSTRUCTIONS,
+    instructions=(
+        f"Calendar: event refs look like e:GONY74V. Times accept {WHEN_FORMATS}. "
+        "cal_draft and cal_update save without notifying anyone; cal_send, cal_respond and cal_cancel "
+        "notify other people, so call them only after explicit user approval."
+    ),
 )

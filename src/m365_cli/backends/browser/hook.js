@@ -1,6 +1,10 @@
 (() => {
-  const VERSION = 13;
+  const VERSION = 16;
   if (window.__m365cli && window.__m365cli.version === VERSION) return;
+
+  window.addEventListener('beforeunload', (e) => {
+    e.stopImmediatePropagation();
+  }, true);
 
   const bearers = new Map();
   const skypes = new Map();
@@ -81,11 +85,16 @@
     return xhrHeader.apply(this, arguments);
   };
 
-  const stored = (suffix) => {
-    const key = Object.keys(localStorage).find((k) => k.endsWith(suffix));
+  const keyFor = (suffix) => Object.keys(localStorage).find((k) => k.endsWith(suffix)) || null;
+  let primaryKey = null;
+  let serviceKey = null;
+
+  const readKey = (key) => {
     if (!key) return null;
+    const raw = localStorage.getItem(key);
+    if (raw === null) return null;
     try {
-      const parsed = JSON.parse(localStorage.getItem(key));
+      const parsed = JSON.parse(raw);
       return parsed && parsed.item !== undefined ? parsed.item : parsed;
     } catch {
       return null;
@@ -93,7 +102,11 @@
   };
 
   const primaryId = () => {
-    const value = stored('.PrimaryUserId.PrimaryUserId');
+    let value = readKey(primaryKey);
+    if (value === null) {
+      primaryKey = keyFor('.PrimaryUserId.PrimaryUserId');
+      value = readKey(primaryKey);
+    }
     return typeof value === 'string' ? value : null;
   };
 
@@ -117,7 +130,11 @@
   const serviceMap = () => {
     const id = primaryId();
     if (!id) return {};
-    const value = stored('.' + id + '.Discover.DISCOVER-REGION-GTM');
+    let value = readKey(serviceKey);
+    if (value === null || !serviceKey || !serviceKey.includes('.' + id + '.')) {
+      serviceKey = keyFor('.' + id + '.Discover.DISCOVER-REGION-GTM');
+      value = readKey(serviceKey);
+    }
     return value && typeof value === 'object' ? value : {};
   };
 
@@ -156,6 +173,8 @@
     };
   };
 
+  const isFresh = (token) => Boolean(token && (!token.exp || token.exp > Date.now() + 30000));
+
   const call = async (req) => {
     const user = me();
     if (!user) return { status: 0, error: 'no-token account' };
@@ -165,7 +184,7 @@
     for (const auth of req.auth || []) {
       if (auth === 'skype' || auth === 'ams') {
         const skype = skypes.get(user.tid);
-        if (!skype) return { status: 0, error: 'no-skype-token' };
+        if (!isFresh(skype)) return { status: 0, error: 'no-skype-token' };
         if (auth === 'ams') {
           headers['Authorization'] = 'skype_token ' + skype.value;
         } else {
@@ -174,11 +193,17 @@
         }
       } else {
         const token = bearers.get(user.tid + '|' + auth);
-        if (!token) return { status: 0, error: 'no-token ' + auth };
+        if (!isFresh(token)) return { status: 0, error: 'no-token ' + auth };
         headers['Authorization'] = token.value;
       }
     }
-    const init = { method: req.method || 'GET', headers, credentials: 'omit' };
+    const init = {
+      method: req.method || 'GET',
+      headers,
+      credentials: 'omit',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(req.timeoutMs || 25000),
+    };
     if (req.bodyBase64) {
       init.body = Uint8Array.from(atob(req.bodyBase64), (c) => c.charCodeAt(0));
     } else if (req.body !== undefined && req.body !== null) {
@@ -187,6 +212,9 @@
     }
     try {
       const response = await originalFetch(base + req.path, init);
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        return { status: 401, body: 'redirected to sign-in' };
+      }
       const out = { status: response.status, retryAfter: response.headers.get('Retry-After') };
       if (req.binary) {
         const bytes = new Uint8Array(await response.arrayBuffer());
@@ -200,12 +228,27 @@
       }
       return out;
     } catch (e) {
-      return { status: 0, error: String((e && e.message) || e) };
+      const timedOut = Boolean(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      return { status: 0, error: String((e && e.message) || e), timeout: timedOut };
     }
   };
 
+  const callMany = async (reqs, limit = 6) => {
+    const out = new Array(reqs.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < reqs.length) {
+        const i = next++;
+        out[i] = await call(reqs[i]);
+      }
+    };
+    const count = Math.min(Math.max(1, limit || 6), reqs.length);
+    await Promise.all(Array.from({ length: count }, worker));
+    return out;
+  };
+
   Object.defineProperty(window, '__m365cli', {
-    value: Object.freeze({ version: VERSION, status, call }),
+    value: Object.freeze({ version: VERSION, status, call, callMany }),
     configurable: true,
   });
 })();

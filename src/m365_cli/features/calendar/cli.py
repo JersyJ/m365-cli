@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, time, timedelta
-from typing import Annotated, cast
+from typing import Annotated
 
 import typer
 
@@ -10,8 +10,8 @@ from m365_cli.core.cli_support import confirm_send, read_body, split_list
 from m365_cli.core.feature import ContextProvider
 from m365_cli.core.timeutil import parse_when
 from m365_cli.features.calendar import render
-from m365_cli.features.calendar.api import CalendarApi, calendar_api
-from m365_cli.features.calendar.models import Repeat, RepeatEvery, Response, ResponseChoice
+from m365_cli.features.calendar.models import Repeat, RepeatUnit, Response
+from m365_cli.features.calendar.service import CalendarService
 
 Ref = Annotated[str, typer.Argument(help="Event ref e:… (or a meeting-request mail ref m:…).")]
 People = Annotated[list[str] | None, typer.Option(help="Names/emails; repeat or comma-separate.")]
@@ -27,15 +27,15 @@ def build_cli(get_ctx: ContextProvider) -> typer.Typer:
     """`m365 calendar …` commands."""
     app = typer.Typer(help="Events, invitations, responses and free time.", no_args_is_help=True)
 
-    def api() -> CalendarApi:
-        return calendar_api(get_ctx())
+    def api() -> CalendarService:
+        return CalendarService(get_ctx())
 
     _reading_commands(app, api)
     _writing_commands(app, api)
     return app
 
 
-def _reading_commands(app: typer.Typer, api: Callable[[], CalendarApi]) -> None:
+def _reading_commands(app: typer.Typer, api: Callable[[], CalendarService]) -> None:
     """Commands that only read: list, read, free."""
 
     @app.command("list")
@@ -78,7 +78,7 @@ def _reading_commands(app: typer.Typer, api: Callable[[], CalendarApi]) -> None:
         typer.echo(render.free_time(result))
 
 
-def _writing_commands(app: typer.Typer, api: Callable[[], CalendarApi]) -> None:
+def _writing_commands(app: typer.Typer, api: Callable[[], CalendarService]) -> None:
     """Commands that change the calendar or notify people: new, update, cleanup, send, respond, cancel."""
 
     @app.command()
@@ -97,7 +97,7 @@ def _writing_commands(app: typer.Typer, api: Callable[[], CalendarApi]) -> None:
         yes: Yes = False,
         draft: Annotated[bool, typer.Option("--draft", help="Save without sending.")] = False,
         every: Annotated[
-            RepeatEvery | None, typer.Option("--every", help="Repeat: day | week | month.")
+            RepeatUnit | None, typer.Option("--every", help="Repeat: day | week | month.")
         ] = None,
         on: Annotated[
             str | None, typer.Option("--on", help="Weekdays for --every week, e.g. mon,wed.")
@@ -112,7 +112,7 @@ def _writing_commands(app: typer.Typer, api: Callable[[], CalendarApi]) -> None:
         repeat = (
             Repeat.model_validate(
                 {
-                    "every": every.value,
+                    "every": every,
                     "days": split_list([on]) if on else None,
                     "until": parse_when(until).date() if until else None,
                     "count": count,
@@ -207,15 +207,15 @@ def _writing_commands(app: typer.Typer, api: Callable[[], CalendarApi]) -> None:
     @app.command()
     def respond(
         ref: Ref,
-        response: Annotated[ResponseChoice, typer.Argument(help="accept | tentative | decline")],
+        response: Annotated[Response, typer.Argument(help="accept | tentative | decline")],
         comment: Annotated[str, typer.Option("--comment", "-m")] = "",
         series: Annotated[bool, typer.Option("--series", help="Answer the whole recurring series.")] = False,
         yes: Yes = False,
     ) -> None:
         """Accept, tentatively accept or decline a meeting (sends the response)."""
         what = f"the whole series of {ref}" if series else ref
-        if yes or typer.confirm(f"Send '{response.value}' for {what}?", default=False):
-            typer.echo(api().respond(ref, cast(Response, response.value), comment=comment, series=series))
+        if yes or typer.confirm(f"Send '{response}' for {what}?", default=False):
+            typer.echo(api().respond(ref, response, comment=comment, series=series))
 
     @app.command()
     def cancel(

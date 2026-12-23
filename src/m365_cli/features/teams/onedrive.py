@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from m365_cli.backends.teams.session import TeamsAuthError, TeamsSession
+from m365_cli.backends.teams.session import TeamsApiError, TeamsAuthError, TeamsSession
 from m365_cli.core.errors import BackendUnavailableError, InvalidInputError, M365Error
 from m365_cli.core.paths import local_path
 from m365_cli.features.teams.models import AttachedFile, Member
@@ -18,6 +18,8 @@ MAX_FILE = 250 * 1024 * 1024
 """Largest file we send; the bytes travel base64-encoded through the browser tab in chunks."""
 SIMPLE_UPLOAD = 4 * 1024 * 1024
 """Files up to this size go up in one request, as Teams does; larger ones through an upload session."""
+DOWNLOAD_CHUNK = 16 * 1024 * 1024
+"""Range size for chunked SharePoint downloads."""
 _ORGID = "8:orgid:"
 
 
@@ -93,12 +95,7 @@ class ChatFiles:
             TeamsAuthError: Teams has not signed in to OneDrive in this browser yet.
         """
         if not self._site:
-            host = str((self._session.status() or {}).get("oneDrive") or "")
-            if not host:
-                raise TeamsAuthError(
-                    "Teams has no OneDrive sign-in in this browser yet. Open Files in the Teams window once, "
-                    "then retry."
-                )
+            host = self._session.one_drive()
             drive = self._request(host, "/_api/v2.0/me/drive?$select=webUrl") or {}
             web = str(drive.get("webUrl") or "")
             if "/personal/" not in web:
@@ -176,3 +173,62 @@ class ChatFiles:
 
     def _request(self, base: str, path: str, **kwargs: Any) -> Any:
         return self._session.request(base, path, auth=(SHAREPOINT_AUD,), **kwargs)
+
+
+def sharepoint_hosts(session: TeamsSession) -> set[str]:
+    """The organization's SharePoint hosts, derived from the OneDrive host Teams signed in to."""
+    one_drive = urllib.parse.urlsplit(session.one_drive()).hostname
+    if not one_drive or "-my." not in one_drive:
+        raise TeamsAuthError(
+            "Teams has no OneDrive sign-in in this browser yet. Open Files in the Teams window once, "
+            "then retry."
+        )
+    return {one_drive, one_drive.replace("-my.", ".", 1)}
+
+
+def download_file(session: TeamsSession, entry: dict[str, str]) -> bytes:
+    """Download a shared file's bytes from the organization's SharePoint in chunks.
+
+    Locations come from messages written by other people, so the SharePoint token is only ever sent
+    to the user's own organization's SharePoint hosts.
+
+    Raises:
+        InvalidInputError: The file is not stored in the organization's SharePoint.
+    """
+    base = entry.get("base", "").rstrip("/")
+    url = entry["url"]
+    host = urllib.parse.urlsplit(base).hostname or ""
+    if (
+        not base.startswith("https://")
+        or host not in sharepoint_hosts(session)
+        or urllib.parse.urlsplit(url).hostname != host
+        or not url.startswith(base)
+    ):
+        raise InvalidInputError(
+            f"{entry['name']} is not in your organization's SharePoint ({host or 'unknown host'}); "
+            "not downloaded."
+        )
+    relative = urllib.parse.unquote(url[len(base) :].lstrip("/"))
+    for prefix in ("Documents/", "Shared Documents/"):
+        relative = relative.removeprefix(prefix)
+    item = f"/_api/v2.0/drive/root:/{urllib.parse.quote(relative)}"
+    meta = session.request(base, f"{item}?$select=size,eTag", auth=(SHAREPOINT_AUD,)) or {}
+    size, etag = int(meta.get("size") or 0), str(meta.get("eTag") or "")
+    data = bytearray()
+    while len(data) < size:
+        end = min(len(data) + DOWNLOAD_CHUNK, size) - 1
+        headers = {"Range": f"bytes={len(data)}-{end}"} | ({"If-Match": etag} if etag else {})
+        try:
+            part = session.download(base, f"{item}:/content", auth=(SHAREPOINT_AUD,), headers=headers)
+        except TeamsApiError as exc:
+            if exc.status == 412:
+                raise BackendUnavailableError(
+                    f"{entry['name']} changed while downloading; try again."
+                ) from exc
+            raise
+        if not data and len(part) == size:
+            return part
+        if len(part) != end - len(data) + 1:
+            raise BackendUnavailableError(f"{entry['name']} came back incomplete; try again.")
+        data += part
+    return bytes(data)

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from m365_cli import __version__
 from m365_cli.core.errors import M365Error
+from m365_cli.core.paths import safe_file_name
 
 REPO = "JersyJ/m365-cli"
 _LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -73,9 +74,7 @@ def _api(url: str, token: str | None, accept: str) -> bytes:
                 "Install GitHub CLI and run `gh auth login`, or set GH_TOKEN."
             ) from None
         if exc.code == 404:
-            raise M365Error(
-                f"No release found on {REPO} (or the token has no access to the repo)."
-            ) from None
+            raise M365Error(f"No release found on {REPO} (or the token has no access to the repo).") from None
         raise M365Error(f"GitHub answered {exc.code} for {url}.") from None
     except urllib.error.URLError as exc:
         raise M365Error(f"Cannot reach GitHub: {exc.reason}") from None
@@ -105,9 +104,7 @@ def self_update(echo: Callable[[str], None]) -> None:
     delay, because Windows locks the running m365.exe.
     """
     if repo := source_checkout():
-        raise M365Error(
-            f"This is a source install at {repo}. Update it with: git pull, then uv sync."
-        )
+        raise M365Error(f"This is a source install at {repo}. Update it with: git pull, then uv sync.")
     uv = _find_uv()
     if not uv:
         raise M365Error("uv not found on PATH. Install it first: winget install astral-sh.uv")
@@ -123,13 +120,14 @@ def self_update(echo: Callable[[str], None]) -> None:
         raise M365Error(f"Release {tag} has no .whl asset.")
 
     echo(f"Downloading {asset['name']} ({tag}) ...")
-    tmp = Path(tempfile.gettempdir())
-    wheel = tmp / str(asset["name"])
-    wheel.write_bytes(_api(str(asset["url"]), token, "application/octet-stream"))
+    wheel_bytes = _api(str(asset["url"]), token, "application/octet-stream")
+    wheel_name = safe_file_name(str(asset["name"]))
 
-    log = tmp / "m365-update.log"
     if os.name == "nt":
-        # The running m365.exe locks its own files, so reinstall detached after this process exits.
+        tmp = Path(tempfile.mkdtemp(prefix="m365-update-"))
+        wheel = tmp / wheel_name
+        wheel.write_bytes(wheel_bytes)
+        log = tmp / "m365-update.log"
         script = tmp / "m365-update.bat"
         script.write_text(
             "@echo off\r\n"
@@ -151,5 +149,16 @@ def self_update(echo: Callable[[str], None]) -> None:
         echo(f"Installing {tag} in the background (a few seconds). Log: {log}")
         echo("Check with: m365 version")
     else:
-        subprocess.run([uv, "tool", "install", "--reinstall", str(wheel)], check=True)
+        with tempfile.TemporaryDirectory(prefix="m365-update-") as td:
+            wheel = Path(td) / wheel_name
+            wheel.write_bytes(wheel_bytes)
+            result = subprocess.run(
+                [uv, "tool", "install", "--reinstall", str(wheel)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["unknown error"]
+                raise M365Error(f"uv tool install failed: {detail[0]}")
         echo(f"Installed {tag}.")
