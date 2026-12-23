@@ -15,8 +15,8 @@ from m365_cli.core.context import AppContext
 from m365_cli.core.errors import InvalidInputError, M365Error, NotFoundError
 from m365_cli.core.refs import RefStore
 from m365_cli.features.teams import onedrive, render, rules
-from m365_cli.features.teams.api import teams_api
 from m365_cli.features.teams.models import Digest, Member, Mention, TeamsMessage
+from m365_cli.features.teams.service import TeamsService
 from m365_cli.mcp_server import build_server
 
 NOW_MS = 1_789_000_000_000
@@ -228,7 +228,7 @@ def test_fake_draft_reply_then_send(fake_ctx: AppContext) -> None:
 
 
 def test_fake_new_chat_by_email_and_schedule(fake_ctx: AppContext) -> None:
-    api = teams_api(fake_ctx)
+    api = TeamsService(fake_ctx)
     draft = api.draft("Hello", to="petr.svoboda@example.com")
     assert draft.chat_id == "" and draft.to is not None
     when = fake_ctx.fake.state.clock + timedelta(days=1)
@@ -242,7 +242,7 @@ def test_fake_protected_chat_blocks_send(tmp_path: Any) -> None:
     )
     ctx = AppContext(settings)
     try:
-        api = teams_api(ctx)
+        api = TeamsService(ctx)
         draft = api.draft("hi", chat="Platform squad")
         with pytest.raises(InvalidInputError):
             api.send(draft.ref)
@@ -310,6 +310,99 @@ def test_update_message_requires_one_action(fake_ctx: AppContext) -> None:
     ref = page.splitlines()[2].split("]")[0].lstrip("[")
     with pytest.raises(ToolError, match="exactly one"):
         asyncio.run(build_server(fake_ctx).call_tool("teams_update", {"message_ref": ref}))
+    with pytest.raises(ToolError, match="react="):
+        asyncio.run(
+            build_server(fake_ctx).call_tool("teams_update", {"message_ref": ref, "remove_react": True})
+        )
+
+
+def test_one_on_one_chat_uses_prefetched_profile_without_thread_call(tmp_path: Path) -> None:
+    from m365_cli.backends.browser.session import BrowserConfig
+    from m365_cli.backends.teams.session import TeamsSession
+    from m365_cli.features.teams.store import TeamsStore
+
+    other_guid = OTHER.removeprefix(rules.ORGID_PREFIX)
+    me_guid = ME.removeprefix(rules.ORGID_PREFIX)
+    cid = f"19:{me_guid}_{other_guid}@unq.gbl.spaces"
+    calls: list[str] = []
+
+    class _Session(TeamsSession):
+        def __init__(self) -> None:
+            super().__init__(BrowserConfig(port=1, profile_dir=tmp_path))
+
+        def status(self) -> dict[str, Any]:
+            return {"me": {"oid": me_guid, "name": "Me", "upn": "me@example.com"}}
+
+        def request(self, service: str, path: str, **kwargs: Any) -> Any:
+            calls.append(path)
+            if "/conversations?" in path:
+                return {
+                    "conversations": [{"id": cid, "threadProperties": {"productThreadType": "OneToOneChat"}}]
+                }
+            if "fetchShortProfile" in path:
+                return {"value": [{"mri": OTHER, "displayName": "Jana", "email": "jana@example.com"}]}
+            raise AssertionError(f"Unexpected call {path}")
+
+    svc = _service_with(_Session())
+    svc._refs = RefStore(tmp_path / "refs.sqlite3")
+    svc._store = TeamsStore(tmp_path / "teams.sqlite3")
+    try:
+        chats = svc.chats().items
+        assert [c.title for c in chats] == ["Jana"]
+        assert not any("/v1/threads/" in p for p in calls)
+    finally:
+        svc._refs.close()
+        svc._store.close()
+
+
+def test_chats_without_query_resolves_titles_only_for_returned_page(tmp_path: Path) -> None:
+    from m365_cli.backends.browser.session import BrowserConfig
+    from m365_cli.backends.teams.session import TeamsSession
+    from m365_cli.features.teams.store import TeamsStore
+
+    me_guid = ME.removeprefix(rules.ORGID_PREFIX)
+    thread_calls: list[str] = []
+
+    class _Session(TeamsSession):
+        def __init__(self) -> None:
+            super().__init__(BrowserConfig(port=1, profile_dir=tmp_path))
+
+        def status(self) -> dict[str, Any]:
+            return {"me": {"oid": me_guid, "name": "Me", "upn": "me@example.com"}}
+
+        def request(self, service: str, path: str, **kwargs: Any) -> Any:
+            if "/conversations?" in path:
+                return {
+                    "conversations": [
+                        {
+                            "id": "19:newer@thread.v2",
+                            "threadProperties": {"productThreadType": "Chat"},
+                            "lastMessage": {"originalarrivaltime": "2026-12-22T12:00:00Z"},
+                        },
+                        {
+                            "id": "19:older@thread.v2",
+                            "threadProperties": {"productThreadType": "Chat"},
+                            "lastMessage": {"originalarrivaltime": "2026-12-20T12:00:00Z"},
+                        },
+                    ]
+                }
+            if "/v1/threads/" in path:
+                thread_calls.append(path)
+                return {"members": [{"id": OTHER}]}
+            if "fetchShortProfile" in path:
+                return {"value": [{"mri": OTHER, "displayName": "Jana", "email": "jana@example.com"}]}
+            return {}
+
+    svc = _service_with(_Session())
+    svc._refs = RefStore(tmp_path / "refs.sqlite3")
+    svc._store = TeamsStore(tmp_path / "teams.sqlite3")
+    try:
+        page = svc.chats(limit=1)
+        assert [c.id for c in page.items] == ["19:newer@thread.v2"] and page.has_more
+        assert len(thread_calls) == 1 and "newer" in thread_calls[0]
+    finally:
+        svc._refs.close()
+        svc._store.close()
 
 
 def test_reaction_key() -> None:
@@ -389,11 +482,14 @@ def test_service_digest_gives_the_chat_ref_of_a_channel_reply(tmp_path: Path, mo
 
     svc = _service_with(FeedSession())
     svc._refs = RefStore(tmp_path / "refs.sqlite3")
-    monkeypatch.setattr(svc, "_all_chats", list)
-    digest = svc.digest()
-    assert [m.chat_ref for m in digest.mentions] == [RefStore.make_ref("c", channel)]
-    assert svc._refs.get(digest.mentions[0].chat_ref, kinds="c").item_id == channel
-    assert rules.conversation_id(channel) == channel
+    svc.__dict__["_conversations"] = []
+    try:
+        digest = svc.digest()
+        assert [m.chat_ref for m in digest.mentions] == [RefStore.make_ref("c", channel)]
+        assert svc._refs.get(digest.mentions[0].chat_ref, kinds="c").item_id == channel
+        assert rules.conversation_id(channel) == channel
+    finally:
+        svc._refs.close()
 
 
 def test_parse_activity() -> None:
@@ -587,7 +683,7 @@ def test_save_new_never_overwrites_and_cleans_names(tmp_path) -> None:
 
 
 def test_fake_draft_with_files_previews_access_and_sends(fake_ctx: AppContext, tmp_path) -> None:
-    api = teams_api(fake_ctx)
+    api = TeamsService(fake_ctx)
     report = tmp_path / "report.zip"
     report.write_bytes(b"PK")
     draft = api.draft("", chat="Platform squad", attachments=[str(report)])
@@ -602,7 +698,7 @@ def test_fake_draft_with_files_previews_access_and_sends(fake_ctx: AppContext, t
 
 
 def test_fake_files_refused_for_channels_and_changed_content(fake_ctx: AppContext, tmp_path) -> None:
-    api = teams_api(fake_ctx)
+    api = TeamsService(fake_ctx)
     path = tmp_path / "a.txt"
     path.write_text("one")
     channel = next(c for c in api.chats(kind="channel").items)
@@ -617,7 +713,7 @@ def test_fake_files_refused_for_channels_and_changed_content(fake_ctx: AppContex
 
 
 def test_fake_save_files_any_type_without_overwriting(fake_ctx: AppContext, tmp_path) -> None:
-    api = teams_api(fake_ctx)
+    api = TeamsService(fake_ctx)
     first = api.save_files("Platform squad", str(tmp_path), name="deploy-key")
     again = api.save_files("Platform squad", str(tmp_path))
     assert [p.rsplit("/", 1)[-1] for p in first.saved] == ["deploy-key.txt"]
@@ -634,11 +730,18 @@ class _StubSession:
         self.invite = invite
         self.size = size
         self.fail_delete = fail_delete
-        self.one_drive = one_drive
+        self._has_one_drive = one_drive
         self.calls = []
 
     def status(self):
-        return {"oneDrive": "https://contoso-my.sharepoint.com"} if self.one_drive else {}
+        return {"oneDrive": "https://contoso-my.sharepoint.com"} if self._has_one_drive else {}
+
+    def one_drive(self):
+        if not self._has_one_drive:
+            from m365_cli.backends.teams.session import TeamsAuthError
+
+            raise TeamsAuthError("Teams has no OneDrive sign-in in this browser yet.")
+        return "https://contoso-my.sharepoint.com"
 
     def download(self, service, path, *, auth, headers=None):
         self.calls.append(("GET", service, path, headers))
@@ -666,32 +769,30 @@ def _service_with(session):
 
 
 def test_download_only_from_own_sharepoint_and_in_chunks(monkeypatch) -> None:
-    from m365_cli.features.teams import service as service_module
-
-    monkeypatch.setattr(service_module, "_DOWNLOAD_CHUNK", 4)
-    stub = _StubSession(chunks=[b"abcd", b"ef"], size=6)
-    svc = _service_with(stub)
+    monkeypatch.setattr(onedrive, "DOWNLOAD_CHUNK", 4)
+    stub: Any = _StubSession(chunks=[b"abcd", b"ef"], size=6)
     base = "https://contoso.sharepoint.com/sites/team"
     entry = {"name": "a.bin", "base": base, "url": base + "/Shared Documents/a.bin"}
-    assert svc._download_file(entry) == b"abcdef"
+    assert onedrive.download_file(stub, entry) == b"abcdef"
     ranges = [c[3] for c in stub.calls if c[0] == "GET" and c[3] and "Range" in c[3]]
     assert ranges == [{"Range": "bytes=0-3", "If-Match": '"v1"'}, {"Range": "bytes=4-5", "If-Match": '"v1"'}]
-    assert _service_with(_StubSession(size=0))._download_file(entry) == b""
-    whole = _StubSession(chunks=[b"abcdef"], size=6)
-    assert _service_with(whole)._download_file(entry) == b"abcdef"
-    short = _StubSession(chunks=[b"ab"], size=6)
+    empty: Any = _StubSession(size=0)
+    assert onedrive.download_file(empty, entry) == b""
+    whole: Any = _StubSession(chunks=[b"abcdef"], size=6)
+    assert onedrive.download_file(whole, entry) == b"abcdef"
+    short: Any = _StubSession(chunks=[b"ab"], size=6)
     with pytest.raises(M365Error, match="incomplete"):
-        _service_with(short)._download_file(entry)
+        onedrive.download_file(short, entry)
     evil = {"name": "x.pdf", "base": "https://evil.example.com/s", "url": "https://evil.example.com/s/x.pdf"}
     with pytest.raises(InvalidInputError, match="not in your organization's SharePoint"):
-        svc._download_file(evil)
+        onedrive.download_file(stub, evil)
     sneaky = {
         "name": "x",
         "base": "https://contoso.sharepoint.com",
         "url": "https://contoso.sharepoint.com.evil.io/x",
     }
     with pytest.raises(InvalidInputError):
-        svc._download_file(sneaky)
+        onedrive.download_file(stub, sneaky)
 
 
 def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people() -> None:
@@ -704,7 +805,7 @@ def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people()
             }
         ]
     }
-    stub = _StubSession(invite=wide)
+    stub: Any = _StubSession(invite=wide)
     drive = onedrive.ChatFiles(stub)
     jana = Member(name="Jana", mri="8:orgid:jana", email="jana@contoso.com")
     with pytest.raises(M365Error, match="organization/edit"):
@@ -717,25 +818,28 @@ def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people()
         removed,
         None,
     ) in stub.calls
-    stuck = _StubSession(invite=wide, fail_delete=True)
+    stuck: Any = _StubSession(invite=wide, fail_delete=True)
     with pytest.raises(M365Error, match="Remove it in OneDrive under Manage access"):
         onedrive.ChatFiles(stuck).share(UPLOADED, [jana])
     invite = next(c for c in stub.calls if c[2].endswith("/invite"))
     assert invite[3] == {"recipients": [{"objectId": "jana"}], "roles": ["read"]}
-    ok = _StubSession(invite={"value": [VIEW_LINK]})
+    ok: Any = _StubSession(invite={"value": [VIEW_LINK]})
     assert onedrive.ChatFiles(ok).share(UPLOADED, [jana]) == VIEW_LINK
     assert onedrive.ChatFiles(ok).share(UPLOADED, []) is None
 
 
 def test_draft_take_gives_a_draft_to_one_sender_only(tmp_path) -> None:
-    from m365_cli.features.teams.drafts import DraftFile
     from m365_cli.features.teams.models import TeamsDraft
+    from m365_cli.features.teams.store import TeamsStore
 
-    store = DraftFile(tmp_path / "drafts.json")
-    store.put(TeamsDraft(id="d1", chat_title="x", html="", text="", created=datetime.now()))
-    assert store.take("d1").id == "d1"
-    with pytest.raises(NotFoundError):
-        store.take("d1")
+    store = TeamsStore(tmp_path / "teams.sqlite3")
+    try:
+        store.put_draft(TeamsDraft(id="d1", chat_title="x", html="", text="", created=datetime.now()))
+        assert store.take_draft("d1").id == "d1"
+        with pytest.raises(NotFoundError):
+            store.take_draft("d1")
+    finally:
+        store.close()
 
 
 def test_local_path_turns_windows_paths_into_wsl_paths() -> None:
@@ -818,6 +922,177 @@ def test_read_detailed_shows_sender_ids_only_when_detailed(fake_ctx: AppContext)
     assert heads and all(SENDER_ID_LINE.search(line) for line in heads)
     concise = call(fake_ctx, "teams_read", chat="Jana")
     assert not any(SENDER_ID_LINE.search(line) for line in concise.splitlines() if line.startswith("[p:"))
+
+
+def test_html_to_text_normalizes_crlf_and_collapses_blanks() -> None:
+    text, _, _, _ = rules.html_to_text("<p>Hello</p>\r\n\r\n\r\n<p>World</p>")
+    assert "\r" not in text and text == "Hello\n\nWorld"
+
+
+def test_teams_search_propagates_auth_error_instead_of_empty() -> None:
+    from m365_cli.backends.teams.session import TeamsAuthError
+
+    class _NoTokenSession:
+        def request(self, service: str, path: str, **kwargs: Any) -> Any:
+            raise TeamsAuthError("no token")
+
+    with pytest.raises(TeamsAuthError, match="no token"):
+        _service_with(_NoTokenSession()).search("Azure")
+
+
+def test_teams_adaptive_page_size_and_digest_batching(tmp_path: Path) -> None:
+    from m365_cli.backends.browser.session import BrowserConfig
+    from m365_cli.backends.teams.session import TeamsSession
+    from m365_cli.features.teams.store import TeamsStore
+
+    me_guid = ME.removeprefix(rules.ORGID_PREFIX)
+    seen_single: list[str] = []
+    seen_many: list[list[str]] = []
+    conv = {
+        "id": "19:c1@thread.v2",
+        "threadProperties": {"productThreadType": "Chat", "topic": "Platform"},
+        "lastMessage": {"originalarrivaltime": "2026-12-22T12:00:00Z"},
+    }
+
+    class _Session(TeamsSession):
+        def __init__(self) -> None:
+            super().__init__(BrowserConfig(port=1, profile_dir=tmp_path))
+
+        def status(self) -> dict[str, Any]:
+            return {"me": {"oid": me_guid, "name": "Me", "upn": "me@example.com"}}
+
+        def request(self, service: str, path: str, **kwargs: Any) -> Any:
+            seen_single.append(path)
+            return {"conversations": [conv]} if "/conversations?" in path else {}
+
+        def request_many(
+            self, service: str, paths: list[str], *, auth=("skype",), return_errors: bool = False
+        ) -> list[Any]:
+            seen_many.append(paths)
+            return [{"conversations": [conv]}, {"messages": []}]
+
+    session = _Session()
+    svc = _service_with(session)
+    svc._refs = RefStore(tmp_path / "refs.sqlite3")
+    svc._store = TeamsStore(tmp_path / "teams.sqlite3")
+    try:
+        assert [c.title for c in svc.chats(limit=15).items] == ["Platform"]
+        assert any("pageSize=100" in p for p in seen_single)
+        assert not any("pageSize=500" in p for p in seen_single)
+
+        svc2 = _service_with(session)
+        svc2._refs, svc2._store = svc._refs, svc._store
+        svc2.digest(limit=5)
+        assert len(seen_many) == 1
+        assert "pageSize=500" in seen_many[0][0] and "48:mentions" in seen_many[0][1]
+
+        class _FailMentions(_Session):
+            def request_many(
+                self, service: str, paths: list[str], *, auth=("skype",), return_errors: bool = False
+            ) -> list[Any]:
+                unread_conv = {
+                    **conv,
+                    "properties": {"consumptionhorizon": "100;100;100"},
+                    "lastMessage": {
+                        "id": "200",
+                        "from": OTHER,
+                        "originalarrivaltime": "2026-12-22T12:00:00Z",
+                    },
+                }
+                return [{"conversations": [unread_conv]}, NotFoundError("no mentions")]
+
+        svc3 = _service_with(_FailMentions())
+        svc3._refs, svc3._store = svc._refs, svc._store
+        dig = svc3.digest(limit=5)
+        assert len(dig.unread) == 1 and dig.mentions == []
+
+        class _CachedFailMentions(_Session):
+            def request(self, service: str, path: str, **kwargs: Any) -> Any:
+                if "48:mentions" in path:
+                    from m365_cli.backends.teams.session import TeamsApiError
+
+                    raise TeamsApiError("500", 500)
+                return super().request(service, path, **kwargs)
+
+        cached_session = _CachedFailMentions()
+        cached_session.remember_conversations(
+            [
+                {
+                    **conv,
+                    "properties": {"consumptionhorizon": "100;100;100"},
+                    "lastMessage": {
+                        "id": "200",
+                        "from": OTHER,
+                        "originalarrivaltime": "2026-12-22T12:00:00Z",
+                    },
+                }
+            ],
+            page_size=500,
+        )
+        svc4 = _service_with(cached_session)
+        svc4._refs, svc4._store = svc._refs, svc._store
+        dig2 = svc4.digest(limit=5)
+        assert len(dig2.unread) == 1 and dig2.mentions == []
+    finally:
+        svc._refs.close()
+        svc._store.close()
+
+
+def test_teams_chat_with_email_skips_listing_all_chats_and_reply_batches(tmp_path: Path) -> None:
+    import urllib.parse
+
+    from m365_cli.backends.browser.session import BrowserConfig
+    from m365_cli.backends.teams.session import TeamsSession
+    from m365_cli.core.config import Settings
+    from m365_cli.core.refs import BackendId
+    from m365_cli.features.teams.store import TeamsStore
+
+    me_guid = ME.removeprefix(rules.ORGID_PREFIX)
+    other_guid = OTHER.removeprefix(rules.ORGID_PREFIX)
+    a, b = sorted((me_guid, other_guid))
+    direct_id = f"19:{a}_{b}@unq.gbl.spaces"
+    single_paths: list[str] = []
+    many_paths: list[list[str]] = []
+
+    class _Session(TeamsSession):
+        def __init__(self) -> None:
+            super().__init__(BrowserConfig(port=1, profile_dir=tmp_path))
+
+        def status(self) -> dict[str, Any]:
+            return {"me": {"oid": me_guid, "name": "Me", "upn": "me@example.com"}}
+
+        def request(self, service: str, path: str, **kwargs: Any) -> Any:
+            single_paths.append(path)
+            if "fetchShortProfile" in path:
+                return {"value": [{"mri": OTHER, "displayName": "Jana", "email": "jana@example.com"}]}
+            if direct_id in urllib.parse.unquote(path):
+                return {"id": direct_id, "threadProperties": {"productThreadType": "OneToOneChat"}}
+            raise AssertionError(f"Should not list all conversations: {path}")
+
+        def request_many(
+            self, service: str, paths: list[str], *, auth=("skype",), return_errors: bool = False
+        ) -> list[Any]:
+            many_paths.append(paths)
+            return [
+                {"id": direct_id, "threadProperties": {"productThreadType": "OneToOneChat"}},
+                {"id": "m1", "imdisplayname": "Jana", "from": OTHER, "content": "Hi"},
+            ]
+
+    svc = _service_with(_Session())
+    svc._ctx = type("C", (), {"settings": Settings(data_dir=tmp_path)})()
+    svc._refs = RefStore(tmp_path / "refs.sqlite3")
+    svc._store = TeamsStore(tmp_path / "teams.sqlite3")
+    try:
+        chat, person = svc._chat_with("jana@example.com")
+        assert chat is not None and chat.id == direct_id and person is None
+        assert not any("/conversations?" in p for p in single_paths)
+
+        msg_ref = svc._refs.put(BackendId("p", "m1", direct_id))
+        draft = svc.draft("Sure", reply_to=msg_ref)
+        assert draft.reply_to_id == "m1" and len(many_paths) == 1 and len(many_paths[0]) == 2
+    finally:
+        svc._refs.close()
+        svc._store.close()
 
 
 def test_browser_status_adds_own_mri() -> None:

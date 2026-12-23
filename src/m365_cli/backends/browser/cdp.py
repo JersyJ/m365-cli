@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 from typing import Any
@@ -24,17 +25,27 @@ class ConnectionLostError(BackendUnavailableError):
 class CdpConnection:
     """One DevTools websocket to a browser tab; calls are serialized, events are ignored."""
 
-    def __init__(self, ws_url: str, *, timeout: float = 10) -> None:
-        """Connect to the tab's `webSocketDebuggerUrl`.
+    def __init__(self, ws_url: str, *, timeout: float = 10, sock: socket.socket | None = None) -> None:
+        """Connect to the tab's `webSocketDebuggerUrl` (optionally over a pre-connected `sock`).
 
         Raises:
             BackendUnavailableError: The browser does not accept the connection.
         """
         try:
             self._ws: ClientConnection = connect(
-                ws_url, open_timeout=timeout, max_size=_MAX_MESSAGE, origin=None, compression=None
+                ws_url,
+                sock=sock,
+                open_timeout=timeout,
+                max_size=_MAX_MESSAGE,
+                max_queue=None,
+                ping_interval=None,
+                proxy=None,
+                origin=None,
+                compression=None,
             )
         except (OSError, WebSocketException) as exc:
+            if sock is not None:
+                sock.close()
             raise BackendUnavailableError(f"Cannot connect to the browser tab: {exc}") from exc
         self._next_id = 0
         self._lock = threading.Lock()

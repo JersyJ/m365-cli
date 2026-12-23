@@ -5,14 +5,21 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from m365_cli.core.errors import InvalidInputError
 
 APP_NAME = "m365-cli"
 
-Backend = Literal["outlook", "web", "fake"]
+Backend = Literal["web", "fake"]
 Window = Literal["offscreen", "minimized", "normal"]
+
+_LEGACY_KEYS = {
+    "teams_browser": "browser",
+    "teams_port": "browser_port",
+    "teams_profile_dir": "browser_profile_dir",
+    "teams_window": "browser_window",
+}
 
 
 def _app_dir(env_var: str, fallback: str) -> Path:
@@ -43,18 +50,8 @@ class Settings(BaseModel):
     Sources, later ones win: the defaults below, `config.toml` in `config_dir()`, then the
     environment variables M365_AGENT_BACKEND, M365_AGENT_FAKE_STATE and M365_AGENT_DATA_DIR.
 
-    `backend` is "outlook" (classic Outlook through COM, Windows only), "web" (Outlook on the web in the
-    dedicated browser) or "fake".
-
-    `signature_new` / `signature_reply` are "auto" (Outlook's default signature), "none", or a name.
-    With classic Outlook, `signature_reply` has no effect: on a reply or forward Outlook inserts its own
-    reply signature. With the web backend both are your roaming (cloud) signatures.
-
-    `mail_style` is the font of the text the tool writes, as CSS (e.g. "font-family:Aptos;
-    font-size:11pt"). Empty: classic Outlook's compose font, or the web compose font when one is set.
-
-    `read_protected` lets the web backend show the decrypted text of rights-protected mail. Off by
-    default: such mail is shown as [protected] without its content.
+    Legacy keys `teams_browser`, `teams_port`, `teams_profile_dir`, `teams_window` and
+    `backend = "outlook"` remain accepted for backward compatibility with older config files.
 
     Example config.toml:
 
@@ -67,13 +64,9 @@ class Settings(BaseModel):
         work_hours = [8, 17]
         max_sends_per_minute = 5
         teams_protected = ["All Company*", "*Announcements*"]
-
-    Browser (Teams and the web backend): `teams_port` is the DevTools port of the dedicated browser,
-    `teams_browser` which browser: "chrome", "edge" or the path of its executable (default: Chrome,
-    then Edge), `teams_profile_dir` its profile (default: data_dir / edge-teams for "edge", else
-    data_dir / chrome-teams), `teams_window` where its window starts ("offscreen",
-    "minimized" or "normal"), and `teams_protected` lists chat titles ('*' wildcards) the tool never
-    sends to.
+        browser = "chrome"
+        browser_port = 9222
+        browser_window = "minimized"
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -91,11 +84,34 @@ class Settings(BaseModel):
     work_hours: tuple[int, int] = (8, 17)
     max_sends_per_minute: int = Field(default=5, ge=1, le=60)
     data_dir: Path = Field(default_factory=data_dir)
-    teams_port: int = Field(default=9222, ge=1024, le=65535)
-    teams_browser: str | None = None
-    teams_profile_dir: Path | None = None
-    teams_window: Window = "offscreen"
+    browser: str | None = None
+    browser_port: int = Field(default=9222, ge=1024, le=65535)
+    browser_profile_dir: Path | None = None
+    browser_window: Window = "minimized"
     teams_protected: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compat(cls, data: Any) -> Any:
+        """Accept legacy `teams_*` browser keys and `backend = 'outlook'` from older config files."""
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        for old, new in _LEGACY_KEYS.items():
+            if old in values:
+                old_value = values.pop(old)
+                values.setdefault(new, old_value)
+        if values.get("backend") == "outlook":
+            values["backend"] = "web"
+        return values
+
+    @field_validator("work_hours")
+    @classmethod
+    def _valid_work_hours(cls, value: tuple[int, int]) -> tuple[int, int]:
+        start, end = value
+        if not (0 <= start < end <= 24):
+            raise ValueError("work_hours must satisfy 0 <= start < end <= 24")
+        return value
 
     @classmethod
     def load(cls, path: Path | None = None, **overrides: Any) -> Settings:
@@ -104,7 +120,7 @@ class Settings(BaseModel):
         A `fake_state` without an explicit backend switches to the fake backend.
 
         Raises:
-            InvalidInputError: The file or a value is invalid, or classic Outlook is chosen off Windows.
+            InvalidInputError: The file or a value is invalid.
         """
         path = path or config_dir() / "config.toml"
         values: dict[str, Any] = {}
@@ -118,8 +134,6 @@ class Settings(BaseModel):
             settings = cls.model_validate(values)
         except (tomllib.TOMLDecodeError, ValidationError) as exc:
             raise InvalidInputError(f"Invalid config {path}: {exc}") from exc
-        if settings.backend == "outlook" and os.name != "nt":
-            raise InvalidInputError("backend = 'outlook' (classic Outlook) works only on Windows; use 'web'.")
         return settings
 
 

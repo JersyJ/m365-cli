@@ -39,6 +39,20 @@ class Feature:
     instructions: str = ""
 
 
+def lazy_feature(name: str, help: str, *, instructions: str = "") -> Feature:
+    """Create a Feature whose CLI and MCP modules import lazily on first use by that front-end."""
+
+    def build_cli(get_ctx: ContextProvider) -> typer.Typer:
+        return importlib.import_module(f"m365_cli.features.{name}.cli").build_cli(get_ctx)
+
+    def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
+        importlib.import_module(f"m365_cli.features.{name}.mcp").register_mcp(server, get_ctx)
+
+    return Feature(
+        name=name, help=help, build_cli=build_cli, register_mcp=register_mcp, instructions=instructions
+    )
+
+
 def discover_features(settings: Settings) -> list[Feature]:
     """Import every `m365_cli.features.<name>` package and return its FEATURE unless disabled."""
     import m365_cli.features as pkg

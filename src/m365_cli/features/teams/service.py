@@ -10,17 +10,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from m365_cli.backends.teams.session import TeamsApiError, TeamsAuthError
-from m365_cli.core.doctext import extract_text
+from m365_cli.core.doctext import extract_bytes
 from m365_cli.core.errors import BackendUnavailableError, InvalidInputError, M365Error, NotFoundError
 from m365_cli.core.markup import BodyFormat
 from m365_cli.core.paging import Page, take_page
 from m365_cli.core.paths import local_path, save_new
 from m365_cli.core.refs import BackendId
-from m365_cli.core.text import clean_body, one_line, truncate, with_signoff
+from m365_cli.core.text import one_line, with_signoff
 from m365_cli.core.timeutil import now
 from m365_cli.features.teams import rules
-from m365_cli.features.teams.cache import ProfileCache
-from m365_cli.features.teams.drafts import DraftFile
 from m365_cli.features.teams.models import (
     Chat,
     ChatKind,
@@ -39,8 +37,8 @@ from m365_cli.features.teams.models import (
 )
 from m365_cli.features.teams.onedrive import (
     CHAT_FOLDER,
-    SHAREPOINT_AUD,
     ChatFiles,
+    download_file,
     local_files,
     read_unchanged,
     recipients,
@@ -57,6 +55,7 @@ SUBSTRATE_AUD = "66a88757-258c-4c72-893c-3e8bed4d6899"
 SUBSTRATE_OFFICE = "https://substrate.office.com"
 PRESENCE = "presence"
 _LIST_SIZE = 500
+_FAST_LIST_SIZE = 100
 _MENTIONS = "48:mentions"
 
 
@@ -73,8 +72,6 @@ class _FilesLanded(BackendUnavailableError):
 
 
 _FILE_SCAN = 40
-_DOWNLOAD_CHUNK = 16 * 1024 * 1024
-"""Bytes per download request; each travels base64-encoded through the browser tab."""
 _IMAGE_MAX = 4 * 1024 * 1024
 _MESSAGE_VIEW = "msnp24Equivalent|supportsMessageProperties"
 _PROFILE_PATH = "/beta/users/fetchShortProfile?isMailAddress={}&enableGuest=true&skypeTeamsInfo=true"
@@ -85,31 +82,50 @@ def _q(conversation_id: str) -> str:
 
 
 class TeamsService:
-    """Teams operations against the real Teams web APIs (see `TeamsApi` for the contract)."""
+    """Teams operations (chats, messages, drafts, presence, search, shared files) via the web APIs."""
 
     def __init__(self, ctx: AppContext) -> None:
         """Use the context's Teams session, refs, send log and settings."""
         self._ctx = ctx
         self._session = ctx.teams
         self._refs = ctx.refs
-        self._drafts = DraftFile(ctx.settings.data_dir / "teams-drafts.json")
-        self._profiles = ProfileCache(ctx.settings.data_dir / "teams-people.json")
+        self._store = ctx.teams_store
 
     @cached_property
     def _me(self) -> Member:
-        me = (self._session.status() or {}).get("me") or {}
-        if not me.get("oid"):
-            raise BackendUnavailableError("Teams has not loaded your account yet. Retry in a few seconds.")
+        me = self._session.me()
         return Member(
             name=str(me.get("name") or ""), mri=rules.user_mri(str(me["oid"])), email=str(me.get("upn") or "")
         )
 
+    @staticmethod
+    def _filter_listed(reply: Any) -> tuple[list[dict[str, Any]], int]:
+        raw = (reply or {}).get("conversations") or []
+        now_ms = int(time.time() * 1000)
+        return [c for c in raw if rules.is_listed(c, now_ms=now_ms)], len(raw)
+
     @cached_property
     def _conversations(self) -> list[dict[str, Any]]:
-        path = f"/v1/users/ME/conversations?view=msnp24Equivalent&pageSize={_LIST_SIZE}"
-        reply = self._session.request(CHAT, path) or {}
-        now_ms = int(time.time() * 1000)
-        return [c for c in reply.get("conversations") or [] if rules.is_listed(c, now_ms=now_ms)]
+        def load() -> list[dict[str, Any]]:
+            path = f"/v1/users/ME/conversations?view=msnp24Equivalent&pageSize={_LIST_SIZE}"
+            return self._filter_listed(self._session.request(CHAT, path))[0]
+
+        return self._session.conversations(load, page_size=_LIST_SIZE)
+
+    def _recent_conversations(self, needed: int) -> list[dict[str, Any]]:
+        """Fast top-100 fetch when it provably covers `needed` newest chats, else full 500-chat fetch."""
+        if "_conversations" in self.__dict__:
+            return self._conversations
+        if (cached := self._session.cached_conversations(min_size=_FAST_LIST_SIZE)) is not None and len(
+            cached
+        ) >= needed:
+            return cached
+        path = f"/v1/users/ME/conversations?view=msnp24Equivalent&pageSize={_FAST_LIST_SIZE}"
+        listed, raw_count = self._filter_listed(self._session.request(CHAT, path))
+        if len(listed) >= needed or raw_count < _FAST_LIST_SIZE:
+            self._session.remember_conversations(listed, page_size=_FAST_LIST_SIZE)
+            return listed
+        return self._conversations
 
     def chats(
         self,
@@ -120,26 +136,78 @@ class TeamsService:
         offset: int = 0,
         limit: int = 15,
     ) -> Page[Chat]:
-        """See `TeamsApi.chats`."""
-        found = self._all_chats()
-        if query:
-            found = [c for c in found if rules.matches(c.title, query)]
-        if kind:
-            found = [c for c in found if c.kind == kind]
-        if unread_only:
-            found = [c for c in found if c.unread]
+        """List chats, newest activity first, resolving titles lazily when no `query` is given."""
+        if not query and not kind and not unread_only and offset + limit < _FAST_LIST_SIZE:
+            raw = self._recent_conversations(offset + limit + 1)
+            convs = sorted(raw, key=lambda c: _last_time(c) or datetime.min, reverse=True)
+            page_convs, more = take_page(convs, offset=offset, limit=limit)
+            return Page(items=self._build_chats(page_convs), offset=offset, has_more=more)
+        convs = self._select_conversations(kind=kind, unread_only=unread_only)
+        if not query:
+            page_convs, more = take_page(convs, offset=offset, limit=limit)
+            return Page(items=self._build_chats(page_convs), offset=offset, has_more=more)
+        found = [c for c in self._build_chats(convs) if rules.matches(c.title, query)]
         items, more = take_page(found, offset=offset, limit=limit)
         return Page(items=items, offset=offset, has_more=more)
 
-    def _all_chats(self) -> list[Chat]:
+    def _select_conversations(
+        self, *, kind: ChatKind | None = None, unread_only: bool = False
+    ) -> list[dict[str, Any]]:
         convs = self._conversations
+        if kind:
+            convs = [c for c in convs if rules.chat_kind(c) == kind]
+        if unread_only:
+            convs = [c for c in convs if rules.is_unread(c, self._me)]
+        return sorted(convs, key=lambda c: _last_time(c) or datetime.min, reverse=True)
+
+    def _build_chats(self, convs: list[dict[str, Any]]) -> list[Chat]:
         self._load_profiles(
             [m for c in convs if (m := rules.other_member_mri(str(c.get("id", "")), self._me.mri))]
         )
-        chats = [self._chat(c) for c in convs]
-        return sorted(chats, key=lambda c: c.last_time or datetime.min, reverse=True)
+        self._prefetch_untitled(convs)
+        refs = self._refs.put_many(BackendId("c", str(c["id"])) for c in convs)
+        return [self._chat(c, ref=ref) for c, ref in zip(convs, refs, strict=True)]
 
-    def _chat(self, conv: dict[str, Any]) -> Chat:
+    def _prefetch_untitled(self, convs: list[dict[str, Any]]) -> None:
+        """Batch-fetch thread members for untitled chats whose names are not cached yet."""
+        need: list[str] = []
+        for c in convs:
+            kind = rules.chat_kind(c) or "group"
+            if kind == "channel":
+                continue
+            props = c.get("threadProperties") or {}
+            if props.get("topicThreadTopic") or props.get("topic"):
+                continue
+            cid = str(c["id"])
+            if kind == "chat" and (other := rules.other_member_mri(cid, self._me.mri)):
+                cached_p = self._store.get_profile(other)
+                if cached_p and cached_p.name:
+                    continue
+            cached = self._store.get_profile(f"chat:{cid}")
+            if not (cached and cached.name):
+                need.append(cid)
+        if len(need) < 2:
+            return
+        threads = self._session.request_many(
+            CHAT, [f"/v1/threads/{_q(cid)}?view=msnp24Equivalent" for cid in need]
+        )
+        mris_by_chat: dict[str, list[str]] = {}
+        all_mris: list[str] = []
+        for cid, thread in zip(need, threads, strict=True):
+            mris = [
+                str(m.get("id"))
+                for m in (thread or {}).get("members") or []
+                if str(m.get("id", "")).startswith("8:")
+            ]
+            mris_by_chat[cid] = mris
+            all_mris += mris
+        self._load_profiles(all_mris)
+        self._prefetched_members = mris_by_chat
+
+    def _all_chats(self) -> list[Chat]:
+        return self._build_chats(self._select_conversations())
+
+    def _chat(self, conv: dict[str, Any], *, ref: str | None = None) -> Chat:
         conv_id = str(conv["id"])
         kind = rules.chat_kind(conv) or "group"
         last = conv.get("lastMessage") or {}
@@ -147,13 +215,11 @@ class TeamsService:
         if last and not rules.is_system(last):
             preview = one_line(rules.message_text(last)[0], 90)
         return Chat(
-            ref=self._refs.put(BackendId("c", conv_id)),
+            ref=ref or self._refs.put(BackendId("c", conv_id)),
             id=conv_id,
             kind=kind,
             title=one_line(self._title(conv, kind), 80),
-            last_time=rules.parse_time(
-                last.get("originalarrivaltime") or conv.get("properties", {}).get("lastimreceivedtime")
-            ),
+            last_time=_last_time(conv),
             last_from=one_line(str(last.get("imdisplayname") or ""), 40) if preview else "",
             last_preview=preview,
             unread=rules.is_unread(conv, self._me),
@@ -167,13 +233,14 @@ class TeamsService:
         if kind == "channel":
             team = str(props.get("spaceThreadTopic") or "")
             topic = str(props.get("topicThreadTopic") or props.get("topic") or "")
-            if team and topic and team != topic:
-                return f"{team} / {topic}"
-            return team or topic or "General"
+            return f"{team} / {topic}" if team and topic and team != topic else (team or topic or "General")
         title = str(props.get("topicThreadTopic") or props.get("topic") or "")
+        if not title and kind == "chat" and (other := rules.other_member_mri(conv_id, self._me.mri)):
+            cached_person = self._store.get_profile(other)
+            title = cached_person.name if cached_person else ""
         if title:
             return title
-        cached = self._profiles.get(f"chat:{conv_id}")
+        cached = self._store.get_profile(f"chat:{conv_id}")
         if cached and cached.name:
             return cached.name
         others = [m for m in self._members(conv_id) if not self._is_me(m)]
@@ -186,7 +253,7 @@ class TeamsService:
             )
         if not title:
             return "1:1 chat" if kind == "chat" else "Group chat"
-        self._profiles.put_all([Member(name=title, mri=f"chat:{conv_id}")])
+        self._store.put_profiles([Member(name=title, mri=f"chat:{conv_id}")])
         return title
 
     def _is_me(self, member: Member) -> bool:
@@ -196,18 +263,22 @@ class TeamsService:
 
     def _members(self, conv_id: str) -> list[Member]:
         """Chat members with names: from the directory, else from the names on their messages."""
-        thread = self._session.request(CHAT, f"/v1/threads/{_q(conv_id)}?view=msnp24Equivalent") or {}
-        mris = [
-            str(m.get("id")) for m in thread.get("members") or [] if str(m.get("id", "")).startswith("8:")
-        ]
-        self._load_profiles(mris)
-        members = [self._profiles.get(mri) or Member(name="", mri=mri) for mri in mris]
+        prefetched: dict[str, list[str]] = getattr(self, "_prefetched_members", {})
+        if conv_id in prefetched:
+            mris = prefetched[conv_id]
+        else:
+            thread = self._session.request(CHAT, f"/v1/threads/{_q(conv_id)}?view=msnp24Equivalent") or {}
+            mris = [
+                str(m.get("id")) for m in thread.get("members") or [] if str(m.get("id", "")).startswith("8:")
+            ]
+            self._load_profiles(mris)
+        members = [self._store.get_profile(mri) or Member(name="", mri=mri) for mri in mris]
         if any(not m.name for m in members):
             seen = self._names_on_messages(conv_id)
-            self._profiles.put_all(
+            self._store.put_profiles(
                 [Member(name=seen[m.mri], mri=m.mri) for m in members if not m.name and m.mri in seen]
             )
-            members = [self._profiles.get(m.mri) or m for m in members]
+            members = [self._store.get_profile(m.mri) or m for m in members]
         return members
 
     def _names_on_messages(self, conv_id: str) -> dict[str, str]:
@@ -224,7 +295,7 @@ class TeamsService:
 
     def _load_profiles(self, mris: list[str]) -> None:
         """Look up unknown users; users the directory cannot resolve (other tenants) get no name."""
-        missing = sorted({m for m in mris if m and self._profiles.get(m) is None})
+        missing = sorted({m for m in mris if m and self._store.get_profile(m) is None})
         for start in range(0, len(missing), 50):
             batch = missing[start : start + 50]
             reply = self._session.request(
@@ -232,7 +303,7 @@ class TeamsService:
             )
             found = _profiles_of(reply)
             known = {m.mri for m in found}
-            self._profiles.put_all(found + [Member(name="", mri=m) for m in batch if m not in known])
+            self._store.put_profiles(found + [Member(name="", mri=m) for m in batch if m not in known])
 
     def _profile_by_email(self, email: str) -> Member:
         reply = self._session.request(
@@ -241,7 +312,7 @@ class TeamsService:
         found = _profiles_of(reply)
         if not found:
             raise InvalidInputError(f"No Teams user with email {email}.")
-        self._profiles.put_all(found)
+        self._store.put_profiles(found)
         return found[0]
 
     def _resolve(self, chat: str) -> Chat:
@@ -252,7 +323,8 @@ class TeamsService:
             conv_id = text
         else:
             return rules.pick_one(self._all_chats(), text, "chat", lambda c: c.title)
-        known = next((c for c in self._conversations if c.get("id") == conv_id), None)
+        cached_convs = self.__dict__.get("_conversations") or self._session.cached_conversations() or []
+        known = next((c for c in cached_convs if c.get("id") == conv_id), None)
         if known is None:
             known = self._session.request(
                 CHAT, f"/v1/users/ME/conversations/{_q(conv_id)}?view=msnp24Equivalent"
@@ -264,7 +336,7 @@ class TeamsService:
     def read(
         self, chat: str, *, limit: int = 20, since: datetime | None = None, older: str | None = None
     ) -> MessagePage:
-        """See `TeamsApi.read`."""
+        """Read the newest messages of a chat, oldest first, with optional paging cursor `older`."""
         target = self._resolve(chat)
         if older:
             cursor = self._refs.get(older, kinds="o")
@@ -296,7 +368,7 @@ class TeamsService:
         """
         if not link:
             return ""
-        base = str((self._session.status() or {}).get("chatService") or "")
+        base = self._session.chat_service()
         if not base or not link.startswith(base + "/v1/"):
             return ""
         return link[len(base) :]
@@ -306,7 +378,7 @@ class TeamsService:
         text, mentions, quote, images = rules.message_text(raw)
         sender_mri = rules.mri_of(str(raw.get("from", "")))
         sender = str(raw.get("imdisplayname") or raw.get("fromDisplayNameInToken") or "")
-        if not sender and (profile := self._profiles.get(sender_mri)):
+        if not sender and (profile := self._store.get_profile(sender_mri)):
             sender = profile.name
         thread = str(raw.get("conversationLink") or "").rsplit("/conversations/", 1)[-1] or conv_id
         return TeamsMessage(
@@ -335,7 +407,7 @@ class TeamsService:
         body_format: BodyFormat = "markdown",
         attachments: list[str] | None = None,
     ) -> TeamsDraft:
-        """See `TeamsApi.draft`."""
+        """Prepare a local Teams draft (message, reply, or new 1:1 chat) with optional attachments."""
         files = local_files(attachments)
         if body.strip() or not files:
             rules.check_body(body)
@@ -343,19 +415,25 @@ class TeamsService:
         quote = ""
         target: Chat | None = None
         person: Member | None = None
-        reply_id = reply_mri = reply_name = reply_quote = ""
+        reply_id = reply_quote = ""
         if reply_to:
             ref = self._refs.get(reply_to, kinds="p")
             conv_id = rules.conversation_id(ref.container_id)
-            target = self._resolve(conv_id)
-            original = (
-                self._session.request(
-                    CHAT, f"/v1/users/ME/conversations/{_q(conv_id)}/messages/{ref.item_id}"
-                )
-                or {}
-            )
+            msg_path = f"/v1/users/ME/conversations/{_q(conv_id)}/messages/{ref.item_id}"
+            cached_convs = self.__dict__.get("_conversations") or self._session.cached_conversations() or []
+            known = next((c for c in cached_convs if c.get("id") == conv_id), None)
+            if known is None:
+                conv_path = f"/v1/users/ME/conversations/{_q(conv_id)}?view=msnp24Equivalent"
+                known, original = self._session.request_many(CHAT, [conv_path, msg_path])
+                if not isinstance(known, dict) or "id" not in known:
+                    raise NotFoundError(f"Teams chat {conv_id} not found (deleted, or you left it).")
+                target = self._chat(known)
+                original = original or {}
+            else:
+                target = self._chat(known)
+                original = self._session.request(CHAT, msg_path) or {}
             message = self._message(original, conv_id)
-            reply_id, reply_mri, reply_name = message.id, message.sender_mri, message.sender
+            reply_id = message.id
             reply_quote = f"{message.sender}: {one_line(message.text, 120)}"
             if target.kind != "channel":
                 quote = rules.quote_html(message.id, message.sender_mri, message.sender, message.text)
@@ -386,25 +464,44 @@ class TeamsService:
             text=text,
             reply_to_id=reply_id,
             reply_quote=reply_quote,
-            reply_to_mri=reply_mri,
-            reply_to_name=reply_name,
             mentions=mentions,
             files=files,
             shared_with=shared_with,
             created=now(),
         )
-        self._drafts.put(draft)
+        self._store.put_draft(draft)
         return draft.model_copy(update={"ref": self._refs.put(BackendId("d", draft.id))})
 
     def _chat_with(self, to: str) -> tuple[Chat | None, Member | None]:
         """The 1:1 chat with a person (name or email); for an email without a chat, the person."""
-        one_on_ones = [c for c in self._all_chats() if c.kind == "chat"]
         if "@" not in to:
+            one_on_ones = self._build_chats(self._select_conversations(kind="chat"))
             try:
                 return rules.pick_one(one_on_ones, to, "1:1 chat", lambda c: c.title), None
             except InvalidInputError as exc:
                 raise InvalidInputError(f"{exc} To start a new chat, give the person's email.") from exc
         person = self._profile_by_email(to.strip())
+        cached = self.__dict__.get("_conversations") or self._session.cached_conversations()
+        if cached is not None:
+            for conv in cached:
+                if rules.other_member_mri(str(conv.get("id", "")), self._me.mri) == person.mri:
+                    return self._chat(conv), None
+        me_id = self._me.mri.removeprefix(rules.ORGID_PREFIX)
+        other_id = person.mri.removeprefix(rules.ORGID_PREFIX)
+        if person.mri.startswith(rules.ORGID_PREFIX) and me_id != other_id:
+            a, b = sorted((me_id, other_id))
+            direct_id = f"19:{a}_{b}@unq.gbl.spaces"
+            try:
+                direct = self._session.request(
+                    CHAT, f"/v1/users/ME/conversations/{_q(direct_id)}?view=msnp24Equivalent"
+                )
+                if isinstance(direct, dict) and direct.get("id"):
+                    return self._chat(direct), None
+            except (NotFoundError, TeamsApiError):
+                pass
+            except TeamsAuthError as exc:
+                if "(403)" not in str(exc):
+                    raise
         for conv in self._conversations:
             if rules.other_member_mri(str(conv.get("id", "")), self._me.mri) == person.mri:
                 return self._chat(conv), None
@@ -416,9 +513,9 @@ class TeamsService:
         return self._members(target.id)
 
     def send(self, draft_ref: str, *, send_at: datetime | None = None) -> str:
-        """See `TeamsApi.send`."""
+        """Send (or schedule) a previously saved local Teams draft."""
         draft_id = self._refs.get(draft_ref, kinds="d").item_id
-        draft = self._drafts.get(draft_id)
+        draft = self._store.get_draft(draft_id)
         settings = self._ctx.settings
         rules.check_protected(draft.chat_title, settings.teams_protected)
         if send_at is not None and send_at <= now():
@@ -427,14 +524,16 @@ class TeamsService:
             raise InvalidInputError("A message with files cannot be scheduled; send it now.")
         contents = [read_unchanged(f) for f in draft.files]
         self._ctx.audit.guard("teams_send")
-        draft = self._drafts.take(draft_id)
+        draft = self._store.take_draft(draft_id)
         progress = _Progress()
         try:
             target, message_id = self._deliver(draft, contents, send_at, progress)
         except BaseException:
             if not progress.files_landed:
-                self._drafts.put(draft)
+                self._store.put_draft(draft)
             raise
+        self._session.invalidate_conversations()
+        self.__dict__.pop("_conversations", None)
         when = f" (scheduled for {send_at:%Y-%m-%d %H:%M})" if send_at else ""
         names = f" [files: {', '.join(f.name for f in draft.files)}]" if draft.files else ""
         self._ctx.audit.record("teams_send", f"{draft.chat_title}{when}: {one_line(draft.text, 80)}{names}")
@@ -536,7 +635,7 @@ class TeamsService:
         return conv_id
 
     def status(self, query: str) -> Presence:
-        """See `TeamsApi.status`."""
+        """Look up a colleague's live Teams presence, status note, and directory card."""
         card = self._resolve_contact(query)
         reply = self._session.request(
             PRESENCE,
@@ -558,7 +657,7 @@ class TeamsService:
         )
 
     def mark_read(self, chat: str) -> str:
-        """See `TeamsApi.mark_read`."""
+        """Mark a chat or channel read up to its newest message."""
         target = self._resolve(chat)
         last = self._last_message_id(target.id)
         if not last:
@@ -569,6 +668,8 @@ class TeamsService:
             method="PUT",
             body={"consumptionhorizon": rules.consumption_horizon(last)},
         )
+        self._session.invalidate_conversations()
+        self.__dict__.pop("_conversations", None)
         return f"Marked {target.title} read."
 
     def _last_message_id(self, conv_id: str) -> str:
@@ -580,16 +681,29 @@ class TeamsService:
         return str(messages[0].get("id")) if messages else ""
 
     def digest(self, *, unread_only: bool = True, limit: int = 15) -> Digest:
-        """See `TeamsApi.digest`."""
-        unread = [c for c in self._all_chats() if c.unread][:limit]
-        path = (
+        """Mentions/replies to you, plus unread conversations (only unread chat titles resolved)."""
+        mentions_path = (
             f"/v1/users/ME/conversations/{_MENTIONS}/messages?view={_MESSAGE_VIEW}"
             f"&pageSize={max(limit * 2, 20)}&startTime=1"
         )
-        try:
-            reply = self._session.request(CHAT, path) or {}
-        except M365Error:
-            reply = {}
+        convs_path = f"/v1/users/ME/conversations?view=msnp24Equivalent&pageSize={_LIST_SIZE}"
+        reply: dict[str, Any] = {}
+        if "_conversations" not in self.__dict__ and self._session.cached_conversations(_LIST_SIZE) is None:
+            convs_reply, mentions_reply = self._session.request_many(
+                CHAT, [convs_path, mentions_path], return_errors=True
+            )
+            if isinstance(convs_reply, M365Error):
+                raise convs_reply
+            convs = self._filter_listed(convs_reply)[0]
+            self._session.remember_conversations(convs, page_size=_LIST_SIZE)
+            self.__dict__["_conversations"] = convs
+            reply = {} if isinstance(mentions_reply, M365Error) else (mentions_reply or {})
+        else:
+            try:
+                reply = self._session.request(CHAT, mentions_path) or {}
+            except M365Error:
+                reply = {}
+        unread = self.chats(unread_only=True, limit=limit).items
         mentions: list[Mention] = []
         for raw in reply.get("messages") or []:
             item = rules.parse_activity(raw)
@@ -614,7 +728,7 @@ class TeamsService:
         return Digest(mentions=mentions, unread=unread)
 
     def search(self, query: str, *, offset: int = 0, limit: int = 15) -> Page[SearchHit]:
-        """See `TeamsApi.search`."""
+        """Full-text search across Teams chats and channels."""
         if not query.strip():
             raise InvalidInputError("Give something to search for.")
         body = {
@@ -631,16 +745,13 @@ class TeamsService:
                 }
             ],
         }
-        try:
-            reply = self._session.request(
-                SUBSTRATE,
-                "/search/api/v1/suggestions?scenario=powerbar",
-                method="POST",
-                body=body,
-                auth=(SUBSTRATE_OFFICE,),
-            )
-        except M365Error:
-            return Page(items=[], offset=offset, has_more=False)
+        reply = self._session.request(
+            SUBSTRATE,
+            "/search/api/v1/suggestions?scenario=powerbar",
+            method="POST",
+            body=body,
+            auth=(SUBSTRATE_OFFICE,),
+        )
         hits: list[SearchHit] = []
         for group in (reply or {}).get("Groups") or []:
             for s in group.get("Suggestions") or []:
@@ -662,7 +773,7 @@ class TeamsService:
         return Page(items=hits[:limit], offset=offset, has_more=len(hits) > limit)
 
     def files(self, chat: str, *, limit: int = 30) -> list[SharedFile]:
-        """See `TeamsApi.files`."""
+        """List files shared in a chat's recent messages."""
         found: list[SharedFile] = []
         for raw, entry in self._file_messages(chat):
             found.append(
@@ -678,23 +789,15 @@ class TeamsService:
         return found
 
     def file_text(self, chat: str, name: str) -> FileText:
-        """See `TeamsApi.file_text`."""
+        """Extract text of a shared file from a chat's recent messages."""
         match = self._pick_file(self._shared_entries(chat), name)
-        data = self._download_file(match)
-        import tempfile
-
-        suffix = "." + match["name"].rsplit(".", 1)[-1] if "." in match["name"] else ""
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
-            handle.write(data)
-            temp = Path(handle.name)
-        try:
-            text, cut = truncate(clean_body(extract_text(temp)), self._ctx.settings.body_max_chars)
-        finally:
-            temp.unlink(missing_ok=True)
+        text, cut = extract_bytes(
+            match["name"], download_file(self._session, match), self._ctx.settings.body_max_chars
+        )
         return FileText(name=match["name"], text=text, truncated=cut)
 
     def save_files(self, chat: str, save_to: str, *, name: str | None = None) -> SavedFiles:
-        """See `TeamsApi.save_files`."""
+        """Save one named file (or every recent shared file) from a chat into `save_to`."""
         entries = self._shared_entries(chat)
         if name:
             entries = [self._pick_file(entries, name)]
@@ -703,7 +806,7 @@ class TeamsService:
         failed: list[str] = []
         for entry in entries:
             try:
-                saved.append(str(save_new(directory, entry["name"], self._download_file(entry))))
+                saved.append(str(save_new(directory, entry["name"], download_file(self._session, entry))))
             except (M365Error, OSError) as exc:
                 if name:
                     raise
@@ -727,7 +830,7 @@ class TeamsService:
         return exact[0] if exact else rules.pick_one(entries, name, "shared file", lambda e: e["name"])
 
     def image(self, image_ref: str) -> TeamsImage:
-        """See `TeamsApi.image`. Full size first; the scaled view when that is missing or too large."""
+        """Download an image from a Teams message (full size first, falling back to the scaled view)."""
         found = rules.image_object(self._refs.get(image_ref, kinds="i").item_id)
         if found is None:
             raise InvalidInputError(f"{image_ref} is not an image stored in Teams.")
@@ -746,65 +849,6 @@ class TeamsService:
                 f"Teams gave no viewable image for {image_ref} (missing, too large or not an image)."
             )
         return TeamsImage(ref=image_ref, mime=mime, data=data)
-
-    def _download_file(self, entry: dict[str, str]) -> bytes:
-        """Download a shared file's bytes from SharePoint, using the file's own drive, in chunks.
-
-        The location comes from the message, which anyone in the chat writes, so the SharePoint token is
-        only ever sent to the user's own organization's SharePoint hosts.
-
-        Raises:
-            InvalidInputError: The file is not stored in the organization's SharePoint.
-        """
-        base = entry.get("base", "").rstrip("/")
-        url = entry["url"]
-        host = urllib.parse.urlsplit(base).hostname or ""
-        if (
-            not base.startswith("https://")
-            or host not in self._sharepoint_hosts()
-            or urllib.parse.urlsplit(url).hostname != host
-            or not url.startswith(base)
-        ):
-            raise InvalidInputError(
-                f"{entry['name']} is not in your organization's SharePoint ({host or 'unknown host'}); "
-                "not downloaded."
-            )
-        relative = urllib.parse.unquote(url[len(base) :].lstrip("/"))
-        for prefix in ("Documents/", "Shared Documents/"):
-            relative = relative.removeprefix(prefix)
-        item = f"/_api/v2.0/drive/root:/{urllib.parse.quote(relative)}"
-        meta = self._session.request(base, f"{item}?$select=size,eTag", auth=(SHAREPOINT_AUD,)) or {}
-        size, etag = int(meta.get("size") or 0), str(meta.get("eTag") or "")
-        data = bytearray()
-        while len(data) < size:
-            end = min(len(data) + _DOWNLOAD_CHUNK, size) - 1
-            headers = {"Range": f"bytes={len(data)}-{end}"} | ({"If-Match": etag} if etag else {})
-            try:
-                part = self._session.download(
-                    base, f"{item}:/content", auth=(SHAREPOINT_AUD,), headers=headers
-                )
-            except TeamsApiError as exc:
-                if exc.status == 412:
-                    raise BackendUnavailableError(
-                        f"{entry['name']} changed while downloading; try again."
-                    ) from exc
-                raise
-            if not data and len(part) == size:
-                return part
-            if len(part) != end - len(data) + 1:
-                raise BackendUnavailableError(f"{entry['name']} came back incomplete; try again.")
-            data += part
-        return bytes(data)
-
-    def _sharepoint_hosts(self) -> set[str]:
-        """The organization's SharePoint hosts, from the OneDrive host Teams signed in to."""
-        one_drive = urllib.parse.urlsplit(str((self._session.status() or {}).get("oneDrive") or "")).hostname
-        if not one_drive or "-my." not in one_drive:
-            raise TeamsAuthError(
-                "Teams has no OneDrive sign-in in this browser yet. Open Files in the Teams window once, "
-                "then retry."
-            )
-        return {one_drive, one_drive.replace("-my.", ".", 1)}
 
     def _file_messages(self, chat: str) -> Iterator[tuple[dict[str, Any], dict[str, str]]]:
         """Yield (message, file-entry) pairs for files in a chat's recent messages, newest first."""
@@ -828,13 +872,15 @@ class TeamsService:
         delete: bool = False,
         body_format: BodyFormat = "markdown",
     ) -> str:
-        """See `TeamsApi.update_message`."""
+        """React to a Teams message, or edit or delete one of your own."""
         ref = self._refs.get(message_ref, kinds="p")
         conv_id = ref.container_id.split(";", 1)[0]
         base = f"/v1/users/ME/conversations/{_q(conv_id)}/messages/{ref.item_id}"
         chosen = [bool(react or remove_react), edit is not None, delete]
         if sum(chosen) != 1:
             raise InvalidInputError("Give exactly one of: react, edit, delete.")
+        if remove_react and not react:
+            raise InvalidInputError("Give react=<emoji> with remove_react=true.")
         if delete:
             self._ctx.audit.guard("teams_delete")
             self._session.request(CHAT, f"{base}?behavior=softDelete", method="DELETE")
@@ -899,16 +945,13 @@ class TeamsService:
                 }
             ],
         }
-        try:
-            reply = self._session.request(
-                SUBSTRATE,
-                "/search/api/v1/suggestions?scenario=peoplepicker.newChat",
-                method="POST",
-                body=body,
-                auth=(SUBSTRATE_AUD,),
-            )
-        except M365Error:
-            return []
+        reply = self._session.request(
+            SUBSTRATE,
+            "/search/api/v1/suggestions?scenario=peoplepicker.newChat",
+            method="POST",
+            body=body,
+            auth=(SUBSTRATE_AUD,),
+        )
         out: list[dict[str, str]] = []
         for group in (reply or {}).get("Groups") or []:
             for s in group.get("Suggestions") or []:
@@ -944,6 +987,13 @@ class TeamsService:
             "department": str(card.get("department") or ""),
             "office": str(card.get("userLocation") or ""),
         }
+
+
+def _last_time(conv: dict[str, Any]) -> datetime | None:
+    last = conv.get("lastMessage") or {}
+    return rules.parse_time(
+        last.get("originalarrivaltime") or (conv.get("properties") or {}).get("lastimreceivedtime")
+    )
 
 
 def _profiles_of(reply: Any) -> list[Member]:

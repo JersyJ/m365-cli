@@ -1,29 +1,13 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 Response = Literal["accept", "tentative", "decline"]
+RepeatUnit = Literal["day", "week", "month"]
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-
-
-class ResponseChoice(StrEnum):
-    """CLI-facing mirror of `Response`."""
-
-    ACCEPT = "accept"
-    TENTATIVE = "tentative"
-    DECLINE = "decline"
-
-
-class RepeatEvery(StrEnum):
-    """CLI-facing values of `Repeat.every`."""
-
-    DAY = "day"
-    WEEK = "week"
-    MONTH = "month"
 
 
 class _Model(BaseModel):

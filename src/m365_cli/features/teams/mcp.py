@@ -10,15 +10,8 @@ from m365_cli.core.markup import BodyFormat
 from m365_cli.core.mcp_support import LOCAL_WRITE, READ_ONLY, SEND_META, SENDS, ResponseFormat, tool_errors
 from m365_cli.core.timeutil import WHEN_FORMATS, parse_since, parse_when
 from m365_cli.features.teams import render
-from m365_cli.features.teams.api import TeamsApi, teams_api
 from m365_cli.features.teams.models import ChatKind
-
-INSTRUCTIONS = (
-    "Teams: chat refs look like c:7KQ2PXA, message refs p:…, image refs i:… (look at one with teams_image), "
-    "draft refs d:…. Tools accept a chat as a ref or by name (chat title, or the person of a 1:1 chat). "
-    "Sending is two-step: teams_draft returns a preview; show it to the user and call teams_send only after "
-    "they explicitly approve."
-)
+from m365_cli.features.teams.service import TeamsService
 
 ChatArg = Annotated[
     str,
@@ -29,8 +22,8 @@ ChatArg = Annotated[
 def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
     """Register the Teams tools."""
 
-    def api() -> TeamsApi:
-        return teams_api(get_ctx())
+    def api() -> TeamsService:
+        return TeamsService(get_ctx())
 
     @server.tool(title="Find Teams chats", annotations=READ_ONLY, structured_output=False)
     @tool_errors
@@ -41,14 +34,20 @@ def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
         kind: Annotated[ChatKind | None, Field(description="chat (1:1) | group | meeting | channel.")] = None,
         unread_only: Annotated[bool, Field(description="Only chats with unread messages.")] = False,
         offset: Annotated[int, Field(ge=0, description="Skip this many chats (paging).")] = 0,
-        limit: Annotated[int, Field(ge=1, le=50, description="Number of chats.")] = 15,
+        limit: Annotated[int | None, Field(ge=1, le=50, description="Number of chats (default 15).")] = None,
     ) -> str:
         """List Teams chats, newest activity first: ref, kind, title, time, unread mark, last message.
 
         Deleted teams and channels you have left are not listed.
         """
         return render.chats(
-            api().chats(query=query, kind=kind, unread_only=unread_only, offset=offset, limit=limit)
+            api().chats(
+                query=query,
+                kind=kind,
+                unread_only=unread_only,
+                offset=offset,
+                limit=limit or get_ctx().settings.list_limit,
+            )
         )
 
     @server.tool(title="Teams digest", annotations=READ_ONLY, structured_output=False)

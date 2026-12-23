@@ -18,7 +18,6 @@ _BLOCK_END = re.compile(r"</(p|div|li|tr|h[1-6])>|<br\s*/?>", re.I)
 _FONT_FAMILY = re.compile(r"font-family:\s*([^;}]+)", re.I)
 _FONT_SIZE = re.compile(r"(?:mso-ansi-)?font-size:\s*([\d.]+)pt", re.I)
 _COLOR = re.compile(r"(?<![-\w])color:\s*(#[0-9a-f]{3,6}|rgb\([^)]*\))", re.I)
-_CHARSET = re.compile(rb"charset=[\"']?([\w-]+)", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,15 +94,3 @@ def body_fragment(document: str) -> str:
     """The inner part of an HTML document's body (the whole text when there is no body element)."""
     m = _BODY.search(document)
     return m.group(1).strip() if m else document.strip()
-
-
-def decode_html_file(raw: bytes) -> str:
-    """Decode an HTML file using its declared charset (Outlook signatures are often windows-1252)."""
-    declared = _CHARSET.search(raw[:2048])
-    for encoding in (declared.group(1).decode() if declared else None, "utf-8", "windows-1252"):
-        if encoding:
-            try:
-                return raw.decode(encoding)
-            except (LookupError, UnicodeDecodeError):
-                continue
-    return raw.decode("utf-8", errors="replace")

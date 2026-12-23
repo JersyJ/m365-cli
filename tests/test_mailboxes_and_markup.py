@@ -8,16 +8,15 @@ from m365_cli.core.errors import InvalidInputError, NotFoundError
 from m365_cli.core.markup import (
     MailStyle,
     body_fragment,
-    decode_html_file,
     parse_style,
     styled,
     to_html,
     to_text,
 )
-from m365_cli.features.calendar.api import calendar_api
+from m365_cli.features.calendar.service import CalendarService
 from m365_cli.features.mail import render
-from m365_cli.features.mail.api import mail_api
 from m365_cli.features.mail.models import MailMessage, MailQuery
+from m365_cli.features.mail.service import MailService
 from tests.test_mcp_server import call
 
 TOMORROW = (datetime(2026, 11, 10), datetime(2026, 11, 11))
@@ -41,48 +40,44 @@ def test_markdown_html_and_text_bodies() -> None:
     assert to_html("<b>x</b>", "markdown") == "<p>&lt;b&gt;x&lt;/b&gt;</p>"
     assert to_html("a < b", "text") == "a &lt; b"
     assert to_text("<p>One</p><p>Two &amp; three</p>", "html") == "One\nTwo & three"
-
-
-def test_signature_file_decoding() -> None:
-    raw = '<html><head><meta charset="windows-1252"></head><body><p>Alex Testovsk\xfd</p></body></html>'
-    assert body_fragment(decode_html_file(raw.encode("windows-1252"))) == "<p>Alex Testovský</p>"
+    assert body_fragment("<html><body><p>Hello</p></body></html>") == "<p>Hello</p>"
 
 
 def test_draft_gets_signature_and_format(fake_ctx: AppContext) -> None:
-    mail = mail_api(fake_ctx)
+    mail = MailService(fake_ctx)
     new = mail.compose("new", to=["Jana"], subject="Plan", body="**Go**")
-    assert new.signature.startswith("new") and new.body_format == "markdown"
+    assert new.signature == "new" and new.body_format == "markdown"
     stored = next(m for m in fake_ctx.fake.state.mails if m.id == fake_ctx.refs.get(new.ref).item_id)
     assert stored.body.endswith("Example Corp")
     reply = mail.compose("reply", ref=mail.find(MailQuery(sender="petr")).items[0].ref, body="Ok")
-    assert reply.signature.startswith("reply") and "added by Outlook" in reply.signature
+    assert reply.signature == "reply"
 
 
 def test_read_shows_bcc_of_a_draft(fake_ctx: AppContext) -> None:
-    mail = mail_api(fake_ctx)
+    mail = MailService(fake_ctx)
     draft = mail.compose("new", to=["Jana"], bcc=["Petr"], subject="Plan", body="Go")
     shown = render.message(mail.read(draft.ref))
     assert "Bcc: " in shown and "Petr" in shown.split("Bcc: ", 1)[1].splitlines()[0]
 
 
 def test_shared_mailbox_find_and_reply_on_behalf(fake_ctx: AppContext) -> None:
-    mail = mail_api(fake_ctx)
-    assert (SHARED_MAILBOX, "shared") in mail.mailboxes()
+    mail = MailService(fake_ctx)
+    assert any(SHARED_MAILBOX in name and kind == "shared" for name, kind in mail.mailboxes())
     own = mail.find(MailQuery(subject="prod subscription")).items
     shared = mail.find(MailQuery(mailbox="team", subject="prod subscription")).items
     assert own == [] and len(shared) == 1
     draft = mail.compose("reply", ref=shared[0].ref, body="Granted.")
-    assert draft.from_mailbox == f"{SHARED_MAILBOX} (on behalf)"
-    assert "From: Team Shared (on behalf)" in render.draft(draft)
+    assert draft.from_mailbox == "team.shared@example.com"
+    assert "From: team.shared@example.com" in render.draft(draft)
     assert draft.saved_in == f"{SHARED_MAILBOX} / Drafts"
     assert f"Saved in: {SHARED_MAILBOX} / Drafts" in render.draft(draft)
-    with pytest.raises(NotFoundError, match="Known:"):
+    with pytest.raises(NotFoundError, match="Mailboxes:"):
         mail.find(MailQuery(mailbox="nonexistent"))
-    assert "Team Shared (shared)" in call(fake_ctx, "mail_mailboxes")
+    assert "Team Shared <team.shared@example.com> (shared)" in call(fake_ctx, "mail_mailboxes")
 
 
 def test_shared_calendar_and_no_access(fake_ctx: AppContext) -> None:
-    cal = calendar_api(fake_ctx)
+    cal = CalendarService(fake_ctx)
     events = cal.find(*TOMORROW, owner="Jana").items
     assert [e.subject for e in events] == ["Workshop: landing zones"]
     assert cal.read(events[0].ref).organizer == "Jana Nováková"
@@ -117,7 +112,7 @@ def test_repeat_rules_and_recurring_draft(fake_ctx: AppContext) -> None:
         check_repeat(Repeat(every="day", until=monday.date(), count=3), monday)
     with pytest.raises(InvalidInputError, match="only works with every='week'"):
         check_repeat(Repeat(every="day", days=["mon"]), monday)
-    draft = calendar_api(fake_ctx).draft(
+    draft = CalendarService(fake_ctx).draft(
         subject="Weekly sync", start=monday, end=monday.replace(hour=10), required=["Jana"], repeat=weekly
     )
     assert draft.repeat == weekly
@@ -128,16 +123,3 @@ def test_repeat_rules_and_recurring_draft(fake_ctx: AppContext) -> None:
         start="2026-11-16 09:00",
         repeat={"every": "day", "count": 5},
     )
-
-
-def test_reply_text_replaces_outlooks_empty_paragraphs() -> None:
-    pytest.importorskip("pywintypes", reason="the classic Outlook backend needs Windows")
-    from m365_cli.features.mail.service import _reply_html
-
-    empty = "<p class=MsoNormal><span style='x'><o:p>&nbsp;</o:p></span></p>"
-    signature = "<div><p class=MsoNormal>Best regards,</p></div>"
-    body = f"<html><body lang=EN-US><div class=WordSection1>{empty}{empty}{signature}</div></body></html>"
-    assert _reply_html(body, "<p>Hi</p>") == (
-        f"<html><body lang=EN-US><div class=WordSection1><p>Hi</p>{signature}</div></body></html>"
-    )
-    assert _reply_html("<body><p>Old</p></body>", "<p>Hi</p>") == "<body><p>Hi</p><br><p>Old</p></body>"

@@ -29,10 +29,15 @@ def test_untrusted_block_cannot_be_closed_early() -> None:
 
 def test_audit_log_limits_sends_per_minute(tmp_path: Path) -> None:
     log = AuditLog(tmp_path / "audit.sqlite3", max_per_minute=2)
-    for n in range(2):
-        log.guard("mail_send")
-        log.record("mail_send", f"mail {n}")
-    with pytest.raises(RateLimitError):
-        log.guard("mail_send")
-    assert [e.summary for e in log.recent()] == ["mail 1", "mail 0"]
-    assert AuditLog(tmp_path / "audit.sqlite3", max_per_minute=5).recent(1)[0].summary == "mail 1"
+    other = AuditLog(tmp_path / "audit.sqlite3", max_per_minute=5)
+    try:
+        for n in range(2):
+            log.guard("mail_send")
+            log.record("mail_send", f"mail {n}")
+        with pytest.raises(RateLimitError):
+            log.guard("mail_send")
+        assert [e.summary for e in log.recent()] == ["mail 1", "mail 0"]
+        assert other.recent(1)[0].summary == "mail 1"
+    finally:
+        log.close()
+        other.close()

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 from pathlib import Path, PureWindowsPath
+from typing import Literal
 
 from m365_cli.core.errors import InvalidInputError
 
@@ -66,3 +68,14 @@ def save_new(directory: Path, name: str, data: bytes) -> Path:
         except FileExistsError:
             path = directory / f"{base.stem} ({n}){base.suffix}"
             n += 1
+
+
+def open_sqlite(
+    path: Path, *, isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED"
+) -> sqlite3.Connection:
+    """Open a WAL-mode SQLite database at `path`, creating parent directories as needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=5, check_same_thread=False, isolation_level=isolation_level)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    return db

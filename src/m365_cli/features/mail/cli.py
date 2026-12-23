@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Annotated, cast
+from typing import Annotated
 
 import typer
 
@@ -11,8 +11,8 @@ from m365_cli.core.feature import ContextProvider
 from m365_cli.core.markup import BodyFormat
 from m365_cli.core.timeutil import parse_since, parse_when
 from m365_cli.features.mail import render
-from m365_cli.features.mail.api import MailApi, mail_api
-from m365_cli.features.mail.models import Draft, FlagAction, FlagChoice, MailQuery
+from m365_cli.features.mail.models import Draft, FlagAction, MailQuery
+from m365_cli.features.mail.service import MailService
 
 Ref = Annotated[str, typer.Argument(help="Mail ref, e.g. m:7KQ2PXA (from `mail list`).")]
 Body = Annotated[str, typer.Option("--body", "-b", help="Text; '-' reads stdin.")]
@@ -33,10 +33,10 @@ def build_cli(get_ctx: ContextProvider) -> typer.Typer:
     """`m365 mail …` commands."""
     app = typer.Typer(help="Read, search, compose and manage mail.", no_args_is_help=True)
 
-    def api() -> MailApi:
-        return mail_api(get_ctx())
+    def api() -> MailService:
+        return MailService(get_ctx())
 
-    def compose(make: Callable[[MailApi], Draft], *, yes: bool, keep: bool) -> None:
+    def compose(make: Callable[[MailService], Draft], *, yes: bool, keep: bool) -> None:
         service = api()
         d = make(service)
         confirm_send(
@@ -52,7 +52,7 @@ def build_cli(get_ctx: ContextProvider) -> typer.Typer:
     return app
 
 
-def _reading_commands(app: typer.Typer, api: Callable[[], MailApi], get_ctx: ContextProvider) -> None:
+def _reading_commands(app: typer.Typer, api: Callable[[], MailService], get_ctx: ContextProvider) -> None:
     """Commands that only read: list, read, digest, thread, waiting."""
 
     @app.command("list")
@@ -144,7 +144,7 @@ def _reading_commands(app: typer.Typer, api: Callable[[], MailApi], get_ctx: Con
         typer.echo("\n".join(f"{name} ({kind})" for name, kind in api().mailboxes()))
 
 
-def _writing_commands(app: typer.Typer, api: Callable[[], MailApi], compose: Callable[..., None]) -> None:
+def _writing_commands(app: typer.Typer, api: Callable[[], MailService], compose: Callable[..., None]) -> None:
     """Commands that change or send mail: new, reply, forward, send, update, attachments."""
 
     @app.command()
@@ -259,7 +259,7 @@ def _writing_commands(app: typer.Typer, api: Callable[[], MailApi], compose: Cal
         since: Annotated[str | None, typer.Option("--since", help="Filter: received at/after.")] = None,
         max_items: Annotated[int, typer.Option("--max", help="Upper limit for filter updates.")] = 50,
         read: Annotated[bool | None, typer.Option("--read/--unread")] = None,
-        flag: Annotated[FlagChoice | None, typer.Option("--flag")] = None,
+        flag: Annotated[FlagAction | None, typer.Option("--flag")] = None,
         category: Annotated[
             list[str] | None, typer.Option("--category", "-c", help="Replace categories.")
         ] = None,
@@ -288,7 +288,7 @@ def _writing_commands(app: typer.Typer, api: Callable[[], MailApi], compose: Cal
             service.update(
                 targets,
                 read=read,
-                flag=cast(FlagAction | None, flag.value if flag else None),
+                flag=flag,
                 categories=split_list(category) if category else None,
                 move_to=move,
                 delete=delete,

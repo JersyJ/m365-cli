@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import contextlib
+from datetime import timedelta
+from typing import Any
 
-import pywintypes
-
-from m365_cli.backends.outlook import Com, Outlook
-from m365_cli.backends.outlook.freebusy import recipient_blocks
-from m365_cli.backends.outlook.items import get
+from m365_cli.backends.outlook_web.session import person_addresses
 from m365_cli.core.context import AppContext
+from m365_cli.core.errors import UnresolvedRecipientsError
+from m365_cli.core.freebusy import parse_freebusy
 from m365_cli.core.timeutil import now
 from m365_cli.features.people.models import Availability, Person
 from m365_cli.features.people.rules import summarize
@@ -15,46 +14,65 @@ from m365_cli.features.people.rules import summarize
 _FREEBUSY_MINUTES = 30
 
 
-def _person(ol: Outlook, recipient: Com) -> Person:
-    entry = recipient.AddressEntry
-    user = None
-    with contextlib.suppress(pywintypes.com_error):
-        user = entry.GetExchangeUser()
-    if user is None:
-        return Person(name=recipient.Name, email=ol.smtp_of(entry))
-    manager = None
-    with contextlib.suppress(pywintypes.com_error):
-        manager = user.GetExchangeUserManager()
-    return Person(
-        name=user.Name,
-        email=get(user, "PrimarySmtpAddress", "") or "",
-        title=get(user, "JobTitle", "") or "",
-        department=get(user, "Department", "") or "",
-        office=get(user, "OfficeLocation", "") or "",
-        phone=get(user, "BusinessTelephoneNumber", "") or "",
-        mobile=get(user, "MobileTelephoneNumber", "") or "",
-        manager=(get(manager, "Name", "") or "") if manager is not None else "",
+class PeopleService:
+    """People on Outlook on the web: the people search (contacts and directory) and Exchange free/busy.
+
+    The manager is not available through this API, so `Person.manager` stays empty.
+    """
+
+    def __init__(self, ctx: AppContext) -> None:
+        """Use the Outlook web session of `ctx`."""
+        self._web = ctx.outlook_web
+
+    def lookup(self, query: str, *, availability_days: int = 0) -> tuple[Person, Availability | None]:
+        """Contact card, plus availability when `availability_days` > 0.
+
+        Raises:
+            UnresolvedRecipientsError: No unique match.
+        """
+        person = self._person(query)
+        if availability_days <= 0 or not person.email:
+            return person, None
+        at = now()
+        start = at.replace(hour=0, minute=0, second=0, microsecond=0)
+        schedules = self._web.schedules(
+            [person.email], start, start + timedelta(days=availability_days), _FREEBUSY_MINUTES
+        )
+        view = schedules[0][1] if schedules else None
+        blocks = parse_freebusy(view, start, _FREEBUSY_MINUTES) if view is not None else None
+        return person, summarize(blocks, at)
+
+    def _person(self, query: str) -> Person:
+        key = query.strip()
+        people = [p for p in self._web.find_people(key) if person_addresses(p)]
+        if "@" in key:
+            match = [p for p in people if key.lower() in (a.lower() for a in person_addresses(p))]
+            return _card(match[0]) if match else Person(name=key, email=key)
+        exact = [p for p in people if str(p.get("DisplayName", "")).lower() == key.lower()]
+        chosen = exact or people
+        if len(chosen) != 1:
+            raise UnresolvedRecipientsError([query])
+        return _card(chosen[0])
+
+
+def _phone(person: dict[str, Any], kind: str) -> str:
+    return next(
+        (
+            str(p.get("Number") or "")
+            for p in person.get("Phones") or []
+            if str(p.get("Type", "")).lower() == kind
+        ),
+        "",
     )
 
 
-class PeopleService:
-    """People: resolve colleagues in the address book and report their availability / out-of-office."""
-
-    def __init__(self, ctx: AppContext) -> None:
-        """Use the Outlook session of `ctx`."""
-        self._session = ctx.outlook
-
-    def lookup(self, query: str, *, availability_days: int = 0) -> tuple[Person, Availability | None]:
-        """Contact card, plus availability when `availability_days` > 0."""
-
-        def run(ol: Outlook) -> tuple[Person, Availability | None]:
-            recipient = ol.recipient(query)
-            person = _person(ol, recipient)
-            if availability_days <= 0:
-                return person, None
-            at = now()
-            return person, summarize(
-                recipient_blocks(recipient, at, _FREEBUSY_MINUTES, availability_days), at
-            )
-
-        return self._session.run(run)
+def _card(person: dict[str, Any]) -> Person:
+    return Person(
+        name=str(person.get("DisplayName") or ""),
+        email=person_addresses(person)[0],
+        title=str(person.get("Title") or person.get("JobTitle") or ""),
+        department=str(person.get("Department") or ""),
+        office=str(person.get("OfficeLocation") or ""),
+        phone=_phone(person, "business"),
+        mobile=_phone(person, "mobile"),
+    )

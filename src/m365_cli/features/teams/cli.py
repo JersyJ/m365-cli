@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
@@ -11,9 +10,9 @@ from m365_cli.core.cli_support import confirm_send, read_body
 from m365_cli.core.feature import ContextProvider
 from m365_cli.core.markup import BodyFormat
 from m365_cli.core.timeutil import parse_since, parse_when
-from m365_cli.features.teams import render, rules
-from m365_cli.features.teams.api import TeamsApi, teams_api
+from m365_cli.features.teams import render
 from m365_cli.features.teams.models import ChatKind
+from m365_cli.features.teams.service import TeamsService
 
 ChatArg = Annotated[
     str, typer.Argument(help="Chat ref (c:…) or name (chat title, or the person of a 1:1 chat).")
@@ -27,27 +26,33 @@ def build_cli(get_ctx: ContextProvider) -> typer.Typer:
     """`m365 teams …` commands."""
     app = typer.Typer(help="Teams chats and channels (in the dedicated Teams browser).", no_args_is_help=True)
 
-    def api() -> TeamsApi:
-        return teams_api(get_ctx())
+    def api() -> TeamsService:
+        return TeamsService(get_ctx())
 
     _read_commands(app, api, get_ctx)
     _write_commands(app, api)
     return app
 
 
-def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: ContextProvider) -> None:
-    """Commands that only read: list, digest, read, search, files, status, browser."""
+def _read_commands(app: typer.Typer, api: Callable[[], TeamsService], get_ctx: ContextProvider) -> None:
+    """Commands that only read: list, digest, read, search, files, image, status."""
 
     @app.command("list")
     def list_(
         query: Annotated[str | None, typer.Argument(help="Words in the title or person's name.")] = None,
         kind: Annotated[ChatKind | None, typer.Option("--kind", "-k")] = None,
         unread: Annotated[bool, typer.Option("--unread", "-u")] = False,
-        limit: Annotated[int, typer.Option("--limit", "-n")] = 15,
+        limit: Annotated[int | None, typer.Option("--limit", "-n")] = None,
         offset: Annotated[int, typer.Option("--offset")] = 0,
     ) -> None:
         """List chats, newest activity first."""
-        page = api().chats(query=query, kind=kind, unread_only=unread, offset=offset, limit=limit)
+        page = api().chats(
+            query=query,
+            kind=kind,
+            unread_only=unread,
+            offset=offset,
+            limit=limit or get_ctx().settings.list_limit,
+        )
         typer.echo(render.chats(page))
 
     @app.command()
@@ -129,36 +134,8 @@ def _read_commands(app: typer.Typer, api: Callable[[], TeamsApi], get_ctx: Conte
         """Live Teams presence and card of a colleague."""
         typer.echo(render.presence(api().status(who)))
 
-    @app.command()
-    def browser(
-        install_sso: Annotated[
-            bool,
-            typer.Option(
-                "--install-sso",
-                help="Open the Web Store page of the Microsoft Single Sign On extension "
-                "in the Teams browser, so you can add it with one click.",
-            ),
-        ] = False,
-    ) -> None:
-        """Start the Teams browser if needed and show its sign-in state (no token values).
 
-        The "me" account includes your Teams user ID ("mri"), the ID that `teams read --full` prints.
-        """
-        if install_sso and get_ctx().settings.teams_browser == "edge":
-            typer.echo("Edge has Microsoft single sign-on built in; no extension is needed.")
-            return
-        if install_sso:
-            get_ctx().teams.open_sso_install()
-            typer.echo(
-                "The Web Store page is open in the Teams browser. "
-                "Click 'Add to Chrome', then sign in to Teams."
-            )
-            return
-        state = rules.with_own_mri(get_ctx().teams.status())
-        typer.echo(json.dumps(state, indent=1, ensure_ascii=False))
-
-
-def _write_commands(app: typer.Typer, api: Callable[[], TeamsApi]) -> None:
+def _write_commands(app: typer.Typer, api: Callable[[], TeamsService]) -> None:
     """Commands that change things: write, send, mark-read, react, edit, delete."""
 
     @app.command()

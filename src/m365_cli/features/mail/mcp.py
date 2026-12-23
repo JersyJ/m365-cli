@@ -19,14 +19,8 @@ from m365_cli.core.mcp_support import (
 )
 from m365_cli.core.timeutil import WHEN_FORMATS, parse_since, parse_when
 from m365_cli.features.mail import render
-from m365_cli.features.mail.api import MailApi, mail_api
 from m365_cli.features.mail.models import ComposeMode, FlagAction, MailQuery
-
-INSTRUCTIONS = (
-    "Mail: refs like m:7KQ2PXA come from mail_find. Sending is two-step: mail_draft returns a preview; "
-    "show it to the user and call mail_send only after they explicitly approve. For many mails at once "
-    "use mail_digest (overview) and mail_update with `where` (bulk changes) instead of one call per mail."
-)
+from m365_cli.features.mail.service import MailService
 
 MailRef = Annotated[str, Field(description="Mail ref from mail_find, e.g. 'm:7KQ2PXA'.")]
 People = Annotated[
@@ -82,8 +76,8 @@ class MailFilter(BaseModel):
 def register_mcp(server: MCPServer, get_ctx: ContextProvider) -> None:
     """Register the mail tools."""
 
-    def api() -> MailApi:
-        return mail_api(get_ctx())
+    def api() -> MailService:
+        return MailService(get_ctx())
 
     @server.tool(title="Find mail", annotations=READ_ONLY, structured_output=False)
     @tool_errors

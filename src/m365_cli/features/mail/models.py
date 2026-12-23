@@ -1,21 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 ComposeMode = Literal["new", "reply", "reply_all", "forward"]
 FlagAction = Literal["set", "clear", "complete"]
-
-
-class FlagChoice(StrEnum):
-    """CLI-facing mirror of `FlagAction`."""
-
-    SET = "set"
-    CLEAR = "clear"
-    COMPLETE = "complete"
 
 
 class _Model(BaseModel):
