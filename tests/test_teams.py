@@ -725,8 +725,9 @@ def test_fake_save_files_any_type_without_overwriting(fake_ctx: AppContext, tmp_
 class _StubSession:
     """Answers OneDrive/SharePoint calls from a script and records them."""
 
-    def __init__(self, chunks=(), invite=None, size=0, fail_delete=False, one_drive=True):
+    def __init__(self, chunks=(), invite=None, size=0, fail_delete=False, one_drive=True, permissions=None):
         self.chunks = list(chunks)
+        self.permissions = permissions
         self.invite = invite
         self.size = size
         self.fail_delete = fail_delete
@@ -751,6 +752,8 @@ class _StubSession:
         self.calls.append((kwargs.get("method", "GET"), service, path, kwargs.get("body")))
         if path.endswith("/invite"):
             return self.invite
+        if path.endswith("/permissions"):
+            return self.permissions
         if kwargs.get("method") == "DELETE" and self.fail_delete:
             raise M365Error("delete refused")
         if "$select=size,eTag" in path:
@@ -826,6 +829,30 @@ def test_share_refuses_and_removes_a_link_that_is_not_view_for_specific_people()
     ok: Any = _StubSession(invite={"value": [VIEW_LINK]})
     assert onedrive.ChatFiles(ok).share(UPLOADED, [jana]) == VIEW_LINK
     assert onedrive.ChatFiles(ok).share(UPLOADED, []) is None
+
+
+def test_share_accepts_direct_access_when_onedrive_returns_no_link() -> None:
+    def grant(oid: str, role: str = "read") -> dict[str, Any]:
+        return {"id": f"p-{oid}", "roles": [role], "grantedToV2": {"user": {"id": oid}}}
+
+    existing = {
+        "id": "existing",
+        "roles": ["read"],
+        "link": {"scope": "existingAccess", "type": "unknown", "webUrl": "https://x"},
+    }
+    people = [Member(name=n, mri=f"8:orgid:{n.lower()}", email=f"{n}@contoso.com") for n in ("Jana", "Petr")]
+    everyone = {"value": [grant("jana"), grant("petr"), grant("me", "owner"), existing]}
+    for invite in ({"value": [grant("jana"), grant("petr")]}, {"value": [existing]}, None):
+        stub: Any = _StubSession(invite=invite, permissions=everyone)
+        assert onedrive.ChatFiles(stub).share(UPLOADED, people) == existing
+        assert not [c for c in stub.calls if c[0] == "DELETE"]
+    for petr in ([], [grant("petr", "write")]):
+        partial: Any = _StubSession(invite=None, permissions={"value": [grant("jana"), *petr, existing]})
+        with pytest.raises(M365Error, match="no view access to Petr"):
+            onedrive.ChatFiles(partial).share(UPLOADED, people)
+    no_link: Any = _StubSession(invite=None, permissions={"value": [grant("jana"), grant("petr")]})
+    with pytest.raises(M365Error, match="did not return a sharing link"):
+        onedrive.ChatFiles(no_link).share(UPLOADED, people)
 
 
 def test_draft_take_gives_a_draft_to_one_sender_only(tmp_path) -> None:

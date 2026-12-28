@@ -21,6 +21,8 @@ SIMPLE_UPLOAD = 4 * 1024 * 1024
 DOWNLOAD_CHUNK = 16 * 1024 * 1024
 """Range size for chunked SharePoint downloads."""
 _ORGID = "8:orgid:"
+_EXISTING_ACCESS = "existingAccess"
+"""Scope of the link that works only for people who already have access; it grants nothing itself."""
 
 
 def local_files(paths: Iterable[str] | None) -> list[AttachedFile]:
@@ -135,7 +137,12 @@ class ChatFiles:
         return item
 
     def share(self, item: dict[str, Any], people: list[Member]) -> dict[str, Any] | None:
-        """Give `people` view access through a 'specific people' link; None when nobody else is in it."""
+        """Give `people` view access; returns the permission for the file card, None if nobody else is in it.
+
+        The permission is a 'specific people' view link. Where the organization's default link is 'people
+        with existing access', OneDrive grants each person access directly and returns no such link; the
+        permission is then the existing-access link, after checking that every person can view the file.
+        """
         if not people:
             return None
         unique = item["sharepointIds"]["listItemUniqueId"]
@@ -149,9 +156,13 @@ class ChatFiles:
             },
             headers={"Prefer": "ReturnSpecificErrorCode,getDefaultLink"},
         )
-        links = [p for p in (reply or {}).get("value") or [] if (p.get("link") or {}).get("webUrl")]
+        links = [
+            p
+            for p in (reply or {}).get("value") or []
+            if (p.get("link") or {}).get("webUrl") and p["link"].get("scope") != _EXISTING_ACCESS
+        ]
         if not links:
-            raise BackendUnavailableError(f"OneDrive did not return a sharing link for {item.get('name')}.")
+            return self._direct_access(item, people)
         link = links[0]
         scope, kind = link["link"].get("scope"), link["link"].get("type")
         if scope != "users" or kind != "view" or set(link.get("roles") or ["read"]) != {"read"}:
@@ -170,6 +181,33 @@ class ChatFiles:
                 "chat members; it was removed and nothing was sent."
             )
         return link
+
+    def _direct_access(self, item: dict[str, Any], people: list[Member]) -> dict[str, Any]:
+        """The existing-access link of a file that `people` were given view access to directly.
+
+        Raises:
+            BackendUnavailableError: Someone has no direct view-only access, or there is no such link.
+        """
+        unique = item["sharepointIds"]["listItemUniqueId"]
+        reply = self._request(self.site(), f"/_api/v2.0/sites/root/items/{unique}/driveItem/permissions")
+        permissions = (reply or {}).get("value") or []
+        viewers = {
+            str(((p.get("grantedToV2") or {}).get("user") or {}).get("id") or "").lower()
+            for p in permissions
+            if p.get("roles") == ["read"]
+        }
+        missing = [m.name or m.mri for m in people if m.mri.removeprefix(_ORGID).lower() not in viewers]
+        if missing:
+            raise BackendUnavailableError(
+                f"OneDrive did not return a sharing link for {item.get('name')} and gave no view access to "
+                + ", ".join(missing)
+                + "."
+            )
+        for permission in permissions:
+            link = permission.get("link") or {}
+            if link.get("scope") == _EXISTING_ACCESS and link.get("webUrl"):
+                return permission
+        raise BackendUnavailableError(f"OneDrive did not return a sharing link for {item.get('name')}.")
 
     def _request(self, base: str, path: str, **kwargs: Any) -> Any:
         return self._session.request(base, path, auth=(SHAREPOINT_AUD,), **kwargs)
